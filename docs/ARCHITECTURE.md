@@ -1,0 +1,269 @@
+# DoushaMedia 总体设计（2026-12-11 起草，所有 DoushaMedia* 子项目共用）
+
+本文件是各子项目的共同约定。改动跨项目契约（调度协议、产物清单、catalog.db 结构、Backend 扩展 API）时，必须同步更新本文件。
+参考代码：`E:\prj\DoushaMedia\refRepo`（Jellyfin 全家、metatube-community）。旧实现：`E:\prj\dousha-media`（admin-tools、worker、jellyfin 分支、plans），只参考流程，不照搬。
+
+## 1. 组件与职责
+
+| 项目 | 技术 | 职责 |
+| --- | --- | --- |
+| DoushaMediaCenter | .NET 10 + Avalonia，Windows 桌面 | 管理端全部：拖入、分析、编辑、码率选择、归档上传、**转码任务分发服务器**、结果登记、缩略图、VMAF、媒体库与刮削、生成 catalog.db 并发布给 Backend、MCP 服务 |
+| DoushaMediaWorker | .NET 10 控制台，win-x64 / linux-x64 | 只做转码：轮询 MediaCenter 领任务 → 从 S3 分发桶下载源 → 转码 → 上传产物到 S3 媒体桶 → 上报文件清单。自更新（GitHub Release 轮询） |
+| DoushaMediaBackend | .NET 10 ASP.NET Core，Linux/Docker | 播放服务：只读 catalog.db，提供 **Jellyfin 兼容 API（只到播放为止，不含管理端）**，加上 Web 用的扩展 API。不刮削、不实时转码 |
+| DoushaMediaWeb | jellyfin-vue 分支（Vue 3 + Vite） | Web 客户端：Jellyfin 能力 + Dousha 扩展（Session 内图片/音乐、分类与子资源排序） |
+
+不再存在：旧的 Jellyfin 分支服务器、AdminTools、Worker 内的 VMAF/缩略图、归档桶/转码桶之分（统一为“归档目录”）、Request 同步数据库。
+
+## 2. 文件级流程（视频）
+
+1. **拖入**：MediaCenter 计算 SHA-256（大小+修改时间相同则跳过）、ffprobe、读包分析（码率、可变帧率、**每秒码率**）、提取内嵌图片。信息写本地 `resource.db`。文件由本地持有（工作目录）。
+2. **编辑（可选，流程化）**：编辑音频信息（音轨语言/标题/默认、删除音轨）、去广告（无损剪切）、去水印（LTX 等模型流程，先留接口与任务骨架）、字幕处理（校对、生成、时间轴对齐）。编辑产生新文件 = 新 Sha256，旧记录删旧插新（见 resource.db 约定）。
+3. **选择码率**：用户选定阶梯（分辨率×编码×CRF/上限）后，加入转码列表。允许先转码，之后再分类、归档、入库。
+4. **确认编码**：上传原始文件到 **NAS 归档目录**（永久）与 **S3 分发桶**（临时），然后删除本地文件。
+   - 本地没有文件而需要再编辑时：从 NAS 下载 → 修改 → 覆盖 NAS 归档 → 重新加入转码列表。
+5. **分发**：Worker 轮询领取任务，按计划转码并上传产物，上报清单。
+6. **收尾**：完成或失败后，删除 S3 分发桶里的源文件；NAS 归档保留。
+7. **缩略图**（用户手动开始）：MediaCenter 通过 HTTP Range 拉取 HLS 产物截取原图，原图存本地 `resource.db`，按设置缩小后存进 catalog.db。
+8. **VMAF**（按需）：MediaCenter 下载产物自行计算，永久保存在本地 `resource.db`。
+9. **入库与发布**：媒体库、刮削信息、产物信息写进 catalog.db，上传到 Backend。
+
+### 音频规则
+- 响度归一化（EBU R128 两遍 loudnorm，目标 -16 LUFS / -1.5 dBTP，可设置）。
+- 输出码率上限 = min(设定码率, 源音轨码率)，绝不高于源。
+
+## 3. 两套 SQLite
+
+| 库 | 所在 | 内容 |
+| --- | --- | --- |
+| `resource.db`（本地管理库） | MediaCenter 运行目录，结构随仓库提交 | 只供管理用：File / FileDerivation / MediaInfo / AudioInfo / SubtitleInfo / ImageInfo / Chapter、每秒码率、转码记录与错误、VMAF、原图缩略图、任务 |
+| `catalog.db`（后台库） | MediaCenter 生成，发布到 Backend | 播放时需要的一切；结构见 §6。Backend 只读，整体替换 |
+
+Backend 自己另有 `state.db`（用户、登录令牌、播放进度、收藏），不随 catalog 替换。
+
+## 4. 调度协议（MediaCenter ⇄ Worker，HTTP+JSON，Worker 轮询）
+
+- MediaCenter 内嵌 Kestrel，默认 `http://0.0.0.0:8780`，前缀 `/api/dispatch/v1`。JSON 用 camelCase，枚举为字符串。
+- 鉴权：首次 `POST /workers/register {joinSecret, name, host}` → `{workerId, token}`；之后所有请求带 `Authorization: Bearer <token>`。
+- `POST /workers/heartbeat {slots, running:[jobId], host:{cpu, memory, gpu?}, version}` → `{settings:{maxSlots, cpuLimit}}`（每 15 秒）。
+- `POST /jobs/claim {freeSlots}` → `200 Job` 或 `204`（Worker 每 10 秒或空闲即调）。
+- `POST /jobs/{id}/progress {phase: Downloading|Transcoding|Merging|Uploading, percent, speed?}`。
+- `POST /jobs/{id}/complete {manifest}`；`POST /jobs/{id}/fail {error, log?}`。
+- 任务 30 分钟无心跳/进度即收回，可重新分配。
+- progress/complete/fail 在任务已不属于该 Worker（取消或收回）时返回 409；阶段无效或 manifest 的 sha 不符返回 400；令牌无效 401。
+- 心跳中缺少某个已领取超过 2 分钟的任务 = Worker 重启，任务重新排队。
+- `Job.output.forcePathStyle`（bool）；AWS 时 `endpoint` 为 null；`sessionToken` 目前恒为 null。
+- 任务状态在 MediaCenter 内另有 Pending（待确认编码）。
+
+```jsonc
+// Job
+{
+  "id": "uuid", "sourceSha256": "...", "sourceSize": 123,
+  "source": { "url": "S3 预签名 GET（分发桶）", "fileName": "a.mkv" },
+  "output": { "endpoint": "...", "region": "...", "bucket": "...", "accessKeyId": "...", "secretAccessKey": "...",
+              "sessionToken": null, "prefix": "media/<sha256>/" },
+  "plan": {
+    "segmentSeconds": 6, "preset": "slow",
+    "video": [ { "id": "1080-h265", "codec": "h265", "width": 1920, "height": 1080, "crf": 22, "maxKbps": 6000 } ],
+    "audio": [ { "trackIndex": 0, "codec": "aac", "kbps": 192, "channels": 2, "normalize": true,
+                 "loudnessTarget": -16, "truePeak": -1.5 } ],
+    "subtitles": [ { "trackIndex": 0, "format": "webvtt" } ],
+    "tonemapHdr": false, "deinterlace": false
+  }
+}
+```
+
+### Worker 转码方式
+- 每个 I 帧（每 `segmentSeconds` 强制 IDR，闭合 GOP）为一段 HLS，先在本地工作目录逐段保存（可断点续做），最后合并为**每个产物一个 fMP4 文件**，HLS 播放列表用 `#EXT-X-BYTERANGE` 指向该文件。
+- 上传的成果：每个视频阶梯一个文件、每条音轨一个文件、每条字幕一个 `.vtt`（PGS 原样 `.sup`）、各自的 media playlist、`bitrate.json`（每秒码率）、`manifest.json`。**不做缩略图、不做 VMAF。**
+- ffmpeg/ffprobe 不随包分发：首次运行与更新时自动下载（jellyfin-ffmpeg 或 BtbN 构建），校验所需编码器（libx265、libx264、libfdk/aac、loudnorm）。
+- 更新与下载分离：独立的 updater 轮询 GitHub Release（`suujonH/DoushaMediaWorker`），发现新版本立即下载并在任务间隙切换。
+
+```jsonc
+// manifest（上传到 <prefix>manifest.json，并作为 complete 的请求体）
+{
+  "jobId": "uuid", "sourceSha256": "...", "durationMs": 1234567,
+  "video": [ { "id": "1080-h265", "codec": "h265", "width": 1920, "height": 1080, "frameRate": 23.976,
+               "bitRate": 4800000, "peakBitRate": 9000000, "key": "media/<sha>/video/1080-h265.mp4",
+               "playlistKey": "media/<sha>/video/1080-h265.m3u8", "codecs": "hvc1.2.4.L120.90", "size": 123 } ],
+  "audio": [ { "trackIndex": 0, "codec": "aac", "channels": 2, "bitRate": 192000, "language": "jpn", "title": null,
+               "isDefault": true, "key": "media/<sha>/audio/0.mp4", "playlistKey": "media/<sha>/audio/0.m3u8",
+               "codecs": "mp4a.40.2", "loudness": -16.0, "size": 123 } ],
+  "subtitles": [ { "trackIndex": 0, "format": "webvtt", "language": "chi", "title": null, "isDefault": false,
+                   "isForced": false, "key": "media/<sha>/subs/0.vtt", "size": 123 } ],
+  "bitrateKey": "media/<sha>/bitrate.json",
+  "files": [ { "key": "...", "size": 123, "sha256": "..." } ]
+}
+```
+
+## 5. 存储
+
+- **NAS 归档目录**：原始文件永久保存，路径由 MediaCenter 设置（如 `\\nas\MediaArchive`），按 `<sha256 前2位>/<sha256>.<ext>` 存放；可读性目录（作品名）由 MediaCenter 另行维护。
+- **S3 分发桶**：仅放待转码源文件，键 `source/<sha256>`，任务结束即删除。
+- **S3 媒体桶**：转码产物，键前缀 `media/<sha256>/`。Backend 用预签名 URL 或代理提供播放。
+- 凭据只存在 MediaCenter 设置里（DPAPI 加密），通过任务下发给 Worker。
+
+## 6. catalog.db 结构（MediaCenter 生成，Backend 只读）
+
+时间为 Unix 毫秒；JSON 列为文本。`PRAGMA user_version` = catalog 结构版本（当前 1）。
+
+```sql
+CREATE TABLE CatalogInfo (Key TEXT NOT NULL PRIMARY KEY, Value TEXT NOT NULL) WITHOUT ROWID;
+-- Keys: Version (发布序号), GeneratedAt, MediaBaseUrl (可选)
+
+CREATE TABLE Library (
+    Id        TEXT    NOT NULL PRIMARY KEY,        -- uuid
+    Name      TEXT    NOT NULL,
+    Category  TEXT    NOT NULL,                    -- 只影响界面：Video / Music / Photo / Mixed
+    SortOrder INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
+CREATE TABLE Item (
+    Id           TEXT    NOT NULL PRIMARY KEY,     -- uuid
+    LibraryId    TEXT    NOT NULL REFERENCES Library (Id) ON DELETE CASCADE,
+    ParentId     TEXT    REFERENCES Item (Id) ON DELETE CASCADE,
+    Kind         TEXT    NOT NULL,                 -- Collection / Session / Video / Image / Audio
+    Name         TEXT    NOT NULL,
+    SortName     TEXT,
+    SortOrder    INTEGER NOT NULL DEFAULT 0,       -- 同级排序（分类与子资源排序）
+    Overview     TEXT,
+    Year         INTEGER,
+    PremiereDate INTEGER,
+    OfficialRating TEXT,
+    CommunityRating REAL,
+    Genres       TEXT,                             -- JSON 数组
+    Studios      TEXT,                             -- JSON 数组
+    People       TEXT,                             -- JSON [{name, role, type}]
+    ProviderIds  TEXT,                             -- JSON {"Tmdb": "...", "MetaTube": "..."}
+    DateCreated  INTEGER NOT NULL,
+    DateModified INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX Item_Parent ON Item (ParentId, SortOrder);
+CREATE INDEX Item_Library ON Item (LibraryId, SortOrder);
+
+CREATE TABLE Media (                               -- Video / Audio 项目的播放源
+    ItemId         TEXT    NOT NULL PRIMARY KEY REFERENCES Item (Id) ON DELETE CASCADE,
+    SourceSha256   TEXT    NOT NULL,
+    Duration       INTEGER NOT NULL,               -- ms
+    StoragePrefix  TEXT    NOT NULL,               -- media/<sha256>/
+    BitrateKey     TEXT
+) WITHOUT ROWID;
+
+CREATE TABLE VideoRendition (
+    ItemId      TEXT    NOT NULL REFERENCES Item (Id) ON DELETE CASCADE,
+    RenditionId TEXT    NOT NULL,                  -- 1080-h265
+    Codec       TEXT    NOT NULL,                  -- h264 / h265
+    Codecs      TEXT    NOT NULL,                  -- RFC 6381，如 hvc1.2.4.L120.90
+    Width       INTEGER NOT NULL,
+    Height      INTEGER NOT NULL,
+    FrameRate   REAL    NOT NULL,
+    BitRate     INTEGER NOT NULL,
+    PeakBitRate INTEGER NOT NULL,
+    Key         TEXT    NOT NULL,
+    PlaylistKey TEXT    NOT NULL,
+    PRIMARY KEY (ItemId, RenditionId)
+) WITHOUT ROWID;
+
+CREATE TABLE AudioTrack (
+    ItemId      TEXT    NOT NULL REFERENCES Item (Id) ON DELETE CASCADE,
+    TrackIndex  INTEGER NOT NULL,
+    Codec       TEXT    NOT NULL,
+    Codecs      TEXT    NOT NULL,
+    Channels    INTEGER NOT NULL,
+    BitRate     INTEGER NOT NULL,
+    Language    TEXT,
+    Title       TEXT,
+    IsDefault   INTEGER NOT NULL,
+    Key         TEXT    NOT NULL,
+    PlaylistKey TEXT    NOT NULL,
+    PRIMARY KEY (ItemId, TrackIndex)
+) WITHOUT ROWID;
+
+CREATE TABLE SubtitleTrack (
+    ItemId     TEXT    NOT NULL REFERENCES Item (Id) ON DELETE CASCADE,
+    TrackIndex INTEGER NOT NULL,
+    Format     TEXT    NOT NULL,                   -- webvtt / pgs
+    Language   TEXT,
+    Title      TEXT,
+    IsDefault  INTEGER NOT NULL,
+    IsForced   INTEGER NOT NULL,
+    Key        TEXT    NOT NULL,
+    PRIMARY KEY (ItemId, TrackIndex)
+) WITHOUT ROWID;
+
+CREATE TABLE Chapter (
+    ItemId       TEXT    NOT NULL REFERENCES Item (Id) ON DELETE CASCADE,
+    ChapterIndex INTEGER NOT NULL,
+    Start        INTEGER NOT NULL,                 -- ms
+    Name         TEXT,
+    ImageId      TEXT    REFERENCES Image (Id) ON DELETE SET NULL,
+    PRIMARY KEY (ItemId, ChapterIndex)
+) WITHOUT ROWID;
+
+CREATE TABLE Image (                               -- 已缩小的图片（封面、海报、章节图、缩略图）
+    Id     TEXT    NOT NULL PRIMARY KEY,           -- 图片字节的 sha256
+    Mime   TEXT    NOT NULL,
+    Width  INTEGER NOT NULL,
+    Height INTEGER NOT NULL,
+    Data   BLOB    NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE ItemImage (
+    ItemId    TEXT    NOT NULL REFERENCES Item (Id) ON DELETE CASCADE,
+    Type      TEXT    NOT NULL,                    -- Primary / Backdrop / Thumb / Logo / Banner
+    Ordinal   INTEGER NOT NULL DEFAULT 0,
+    ImageId   TEXT    NOT NULL REFERENCES Image (Id),
+    PRIMARY KEY (ItemId, Type, Ordinal)
+) WITHOUT ROWID;
+
+CREATE TABLE Trickplay (                           -- 进度条缩略图（拼图）
+    ItemId     TEXT    NOT NULL REFERENCES Item (Id) ON DELETE CASCADE,
+    Width      INTEGER NOT NULL,
+    TileIndex  INTEGER NOT NULL,
+    IntervalMs INTEGER NOT NULL,
+    TileColumns INTEGER NOT NULL,
+    TileRows   INTEGER NOT NULL,
+    ImageId    TEXT    NOT NULL REFERENCES Image (Id),
+    PRIMARY KEY (ItemId, Width, TileIndex)
+) WITHOUT ROWID;
+```
+
+### Jellyfin 映射（Backend）
+- Library → CollectionFolder（View）。Category 只决定 CollectionType（Video→movies/tvshows 由内容判断，Music→music，Photo→photos，Mixed→mixed）。
+- Item.Kind：Collection 含 Session → Series/Season；Library 直属 Video → Movie；Session 下 Video → Episode（IndexNumber = 同级 Video 的序号）；Collection 直属 Video → Movie（BoxSet 子项）。
+- Session 下的 Image / Audio：**Jellyfin 兼容接口不返回**（手机/TV 回退为只显示视频的 Season）；扩展 API 返回完整内容。
+- 播放：`/Items/{id}/PlaybackInfo` 返回单一 HLS 源；`/Videos/{id}/master.m3u8` 由 VideoRendition/AudioTrack/SubtitleTrack 生成，media playlist 与文件走 S3 预签名或代理。
+
+## 7. Backend 扩展 API（给 DoushaMediaWeb）
+
+前缀 `/dousha/v1`，鉴权同 Jellyfin 令牌（`Authorization: MediaBrowser Token="..."` 或 `X-Emby-Token`）。
+- `GET /libraries` → [{id, name, category, sortOrder}]
+- `GET /items/{id}` → 完整项目（含 kind、子项数）
+- `GET /items/{id}/children?kinds=&sort=` → 子项（含 Image/Audio，按 sortOrder）
+- `GET /images/{imageId}` → 图片字节（长缓存）
+- `GET /items/{id}/media` → 播放信息（master URL、音轨、字幕、章节、trickplay）
+- `GET /catalog/version` → {version, generatedAt}
+- `POST /catalog`：请求体为 catalog.db 原始字节，`X-Emby-Token` 为管理员令牌；原子替换并重新打开。
+
+响应约定（Web 已按此实现）：
+- Library.id 与 Jellyfin CollectionFolder id 相同（比较时忽略大小写和连字符）。
+- children 返回 `{items:[{id, kind, name, sortOrder, overview?, duration?(ms), images:[{type, imageId}]}]}`。
+- `/images/{id}` 也接受 `?api_key=`（`<img>` 无法带请求头）。
+- Jellyfin `SortBy=Default` = 按 SortOrder 升序。
+- Session 内音频可通过普通 Jellyfin Items / PlaybackInfo 接口按 id 播放（只是不出现在列表里）。
+
+## 8. MediaCenter 其余功能（与旧 AdminTools 对齐并扩展）
+- 媒体库：新建库 → 添加媒体（窗口：手动输入，或选“自动”+ 刮削站点（MetaTube 提供者、TMDb 等 Jellyfin 默认刮削源）+ ID 先行刮削）；预存封面等图片到本地；进入项目后右侧可确认/选择已编码的数据。
+- 转码列表、Worker 列表（在线、槽位、进度、错误）、错误列表、无损剪切、合并/拆分、片头片尾、字幕编辑与测试、封面选帧、重复检测（来自旧 AdminTools 的功能清单）。
+- 字幕组式流水线：字幕校对、ASR 生成、时间轴对齐、压制前后质量比对（VMAF/SSIM/PSNR）。
+- MCP 服务：把上述能力（查询文件/媒体信息、入队转码、查任务、库与刮削、字幕工具、质量比对）提供给 Agent 调用。
+
+## 9. 通用约定（所有子项目）
+- 代码注释英文、只写关键处；面向用户的界面文字中文；README 简略。
+- 每个仓库有 CI（GitHub Actions）：push/PR 时构建与测试；打 `v*` 标签时出 Release 产物。
+- 及时 Commit 并 Push；信息简短，无署名行。
+- 外部二进制（ffmpeg 等）不进包，由脚本/程序自动下载安装。
+- 更新走 GitHub Release，不再单独抓取。
+- **用户体验优先**：所有选项都在设置界面中可见、可改，但日常操作尽量简单、智能：
+  - 能推算的信息不让用户输入（分辨率阶梯、码率上限、语言、路径等）；
+  - 用可修改的预设（带合理默认值）驱动流程，常用操作一键完成；
+  - 高级项折叠在“高级”里；设置按少量清晰的分类组织。
