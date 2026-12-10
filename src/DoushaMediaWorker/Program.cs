@@ -1,7 +1,9 @@
-﻿using DoushaMediaWorker;
+using DoushaMediaWorker;
 using DoushaMediaWorker.Infrastructure;
 using DoushaMediaWorker.Media;
 using DoushaMediaWorker.Update;
+
+Console.OutputEncoding = System.Text.Encoding.UTF8;
 
 CommandLine line;
 try

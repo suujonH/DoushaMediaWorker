@@ -32,6 +32,11 @@ public class ProtocolTests
         var job = JsonSerializer.Deserialize<Job>(JobJson, Json.Options)!;
         Assert.Equal("6f1c", job.Id);
         Assert.Equal("media/abcdef/", job.Output.Prefix);
+        Assert.True(job.Output.ForcePathStyle); // absent: path style
+        var aws = JsonSerializer.Deserialize<OutputTarget>(
+            """{"endpoint":null,"region":"eu-west-1","bucket":"b","accessKeyId":"a","secretAccessKey":"s","prefix":"p","forcePathStyle":false}""", Json.Options)!;
+        Assert.Null(aws.Endpoint);
+        Assert.False(aws.ForcePathStyle);
         Assert.Equal(6000, job.Plan.Video[0].MaxKbps);
         Assert.Equal(-1.5, job.Plan.Audio[0].TruePeak);
         Assert.Equal("webvtt", job.Plan.Subtitles[0].Format);

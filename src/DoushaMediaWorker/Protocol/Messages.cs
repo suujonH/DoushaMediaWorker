@@ -41,8 +41,10 @@ public sealed record SourceRef
 
 public sealed record OutputTarget
 {
-    public required string Endpoint { get; init; }
+    /// <summary>S3-compatible service URL; null for AWS (then Region picks the endpoint).</summary>
+    public string? Endpoint { get; init; }
     public string? Region { get; init; }
+    public bool ForcePathStyle { get; init; } = true;
     public required string Bucket { get; init; }
     public required string AccessKeyId { get; init; }
     public required string SecretAccessKey { get; init; }

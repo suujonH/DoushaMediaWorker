@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using DoushaMediaWorker.Protocol;
 
 namespace DoushaMediaWorker;
@@ -26,19 +27,24 @@ public sealed class WorkerOptions
     public string? WorkerId { get; set; }
     public string? Token { get; set; }
 
+    [JsonIgnore]
     public static string BaseDir => AppContext.BaseDirectory;
 
     public static string DefaultConfigPath => Path.Combine(BaseDir, "worker.json");
 
+    [JsonIgnore]
     public string EffectiveName => string.IsNullOrWhiteSpace(Name) ? Environment.MachineName : Name;
 
+    [JsonIgnore]
     public string EffectiveWorkDir => Path.GetFullPath(string.IsNullOrWhiteSpace(WorkDir) ? Path.Combine(BaseDir, "work") : WorkDir);
 
+    [JsonIgnore]
     public string EffectiveFfmpegDir => Path.GetFullPath(string.IsNullOrWhiteSpace(FfmpegDir) ? Path.Combine(BaseDir, "ffmpeg") : FfmpegDir);
 
     /// <summary>x265 slow uses about 8-16 threads well; one job per 8 logical cores, 1..4.</summary>
     public static int DefaultSlots(int cores) => Math.Clamp(cores / 8, 1, 4);
 
+    [JsonIgnore]
     public int EffectiveSlots => Slots is > 0 ? Slots.Value : DefaultSlots(Environment.ProcessorCount);
 
     public static WorkerOptions Load(string path)

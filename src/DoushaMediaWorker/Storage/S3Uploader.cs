@@ -19,21 +19,31 @@ public sealed class S3Uploader : IDisposable
     public S3Uploader(OutputTarget target)
     {
         bucket = target.Bucket;
-        https = target.Endpoint.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        var region = string.IsNullOrEmpty(target.Region) ? "us-east-1" : target.Region;
+        https = target.Endpoint is null || target.Endpoint.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
         AWSCredentials credentials = string.IsNullOrEmpty(target.SessionToken)
             ? new BasicAWSCredentials(target.AccessKeyId, target.SecretAccessKey)
             : new SessionAWSCredentials(target.AccessKeyId, target.SecretAccessKey, target.SessionToken);
-        client = new AmazonS3Client(credentials, new AmazonS3Config
+        var config = new AmazonS3Config
         {
-            ServiceURL = target.Endpoint,
-            ForcePathStyle = true,
-            AuthenticationRegion = string.IsNullOrEmpty(target.Region) ? "us-east-1" : target.Region,
+            ForcePathStyle = target.ForcePathStyle,
             // R2 / B2 / MinIO mishandle the SDK's default flexible checksums.
             RequestChecksumCalculation = RequestChecksumCalculation.WHEN_REQUIRED,
             ResponseChecksumValidation = ResponseChecksumValidation.WHEN_REQUIRED,
             MaxErrorRetry = 5,
             Timeout = TimeSpan.FromMinutes(10),
-        });
+        };
+        if (string.IsNullOrEmpty(target.Endpoint))
+        {
+            config.RegionEndpoint = Amazon.RegionEndpoint.GetBySystemName(region);
+        }
+        else
+        {
+            config.ServiceURL = target.Endpoint;
+            config.AuthenticationRegion = region;
+        }
+
+        client = new AmazonS3Client(credentials, config);
     }
 
     public static string ContentType(string key) => Path.GetExtension(key).ToLowerInvariant() switch

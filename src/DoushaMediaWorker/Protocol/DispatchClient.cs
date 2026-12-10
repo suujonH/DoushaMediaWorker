@@ -57,7 +57,8 @@ public sealed class DispatchClient(HttpClient http, string server)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, root + path)
         {
-            Content = JsonContent.Create(body, options: Json.Options),
+            // Buffered with a Content-Length; some servers do not read chunked request bodies.
+            Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(body, Json.Options), System.Text.Encoding.UTF8, "application/json"),
         };
         if (auth && Token is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Token);
         var response = await http.SendAsync(request, ct).ConfigureAwait(false);
