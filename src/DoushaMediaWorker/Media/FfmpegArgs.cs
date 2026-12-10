@@ -15,7 +15,7 @@ public static class FfmpegArgs
     public const string Tonemap =
         "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv";
 
-    public const string Deinterlace = "bwdif=mode=send_frame";
+    public const string Deinterlace = "bwdif=mode=send_frame:deint=interlaced";  // only frames flagged interlaced (broadcast mixes both)
 
     static string N(int v) => v.ToString(CultureInfo.InvariantCulture);
 
