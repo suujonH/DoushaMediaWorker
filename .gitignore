@@ -11,6 +11,3 @@ TestResults/
 
 # Local runtime state (may hold the worker token)
 worker.json
-work/
-ffmpeg/
-update/
