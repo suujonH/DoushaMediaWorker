@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DoushaMediaWorker/DoushaMediaWorker.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DoushaMediaWorker.Tests/DoushaMediaWorker.Tests.csproj" />
+  </Folder>
+</Solution>
