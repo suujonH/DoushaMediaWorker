@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Test
+        run: |
+          sh scripts/install-ffmpeg.sh "$RUNNER_TEMP/ffmpeg"
+          PATH="$RUNNER_TEMP/ffmpeg:$PATH" dotnet test DoushaMediaWorker.slnx -c Release
+
+      - name: Publish
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          for RID in win-x64 linux-x64; do
+            dotnet publish src/DoushaMediaWorker/DoushaMediaWorker.csproj -c Release -r "$RID" \
+              -p:Version="$VERSION" -o "publish/$RID"
+            cp README.md "publish/$RID/"
+          done
+          cp scripts/install-ffmpeg.ps1 publish/win-x64/
+          cp scripts/install-ffmpeg.sh publish/linux-x64/
+          mkdir -p dist
+          (cd publish/win-x64 && zip -q "../../dist/dousha-worker-win-x64.zip" dousha-worker.exe install-ffmpeg.ps1 README.md)
+          (cd publish/linux-x64 && chmod +x dousha-worker install-ffmpeg.sh && tar -czf "../../dist/dousha-worker-linux-x64.tar.gz" dousha-worker install-ffmpeg.sh README.md)
+          ls -l dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
