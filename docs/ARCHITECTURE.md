@@ -35,7 +35,7 @@
 
 | 库 | 所在 | 内容 |
 | --- | --- | --- |
-| `resource.db`（本地管理库） | MediaCenter 运行目录，结构随仓库提交 | 只供管理用：File / FileDerivation / MediaInfo / AudioInfo / SubtitleInfo / ImageInfo / Chapter、每秒码率、转码记录与错误、VMAF、原图缩略图、任务 |
+| `resource.db`（本地管理库） | MediaCenter 运行目录；结构随仓库提交，输出为 `schema/resource.db` 模板，启动时缺失则复制、user_version 变大则按同名列搬迁旧数据（旧文件留作 `resource.v{n}.db`） | 只供管理用：File / FileDerivation / MediaInfo / AudioInfo / SubtitleInfo / ImageInfo / Chapter、每秒码率、转码记录与错误、媒体库（Library / Item / ItemFile / ItemImage，发布时转成 §6）、VMAF、原图缩略图、任务 |
 | `catalog.db`（后台库） | MediaCenter 生成，发布到 Backend | 播放时需要的一切；结构见 §6。Backend 只读，整体替换 |
 
 Backend 自己另有 `state.db`（用户、登录令牌、播放进度、收藏），不随 catalog 替换。
@@ -94,6 +94,11 @@ Backend 自己另有 `state.db`（用户、登录令牌、播放进度、收藏�
   "files": [ { "key": "...", "size": 123, "sha256": "..." } ]
 }
 ```
+
+### bitrate.json（Worker 输出）
+`{"intervalSeconds":1,"video":[{"id":"1080-h265","kbps":[...]}],"audio":[{"id":"0","kbps":[...]}]}`
+trackIndex = 同类流中的序号（ffmpeg `0:a:N` / `0:s:N`），与 resource.db 的 AudioInfo/SubtitleInfo.TrackIndex 一致。progress.speed：转码时为倍速，下载/上传时为 B/s。音频编码可为 aac/opus/flac。
+Worker 补充：409/404/410 = 丢弃任务，401 = 重新注册；心跳列出所有运行中任务（含重启后从磁盘恢复的）。不支持的位图字幕跳过并警告。
 
 ## 5. 存储
 
@@ -227,9 +232,17 @@ CREATE TABLE Trickplay (                           -- 进度条缩略图（拼�
 ) WITHOUT ROWID;
 ```
 
+### MediaCenter 发布规则
+- 只发布可播放内容：Video/Audio 需源文件已完成转码，Image 需原图在缓存中；没有可发布子项的 Collection/Session 不写入。
+- 未进任何库的已转码视频放进「未分类」库；全部入库后该库消失。
+- 图片按最长边缩放：海报等条目图片 1280，Image 条目本身的图片 2560；已是 JPEG/PNG/WebP 且够小则原样。输出 JPEG（透明时 WebP），`Image.Id` = 输出字节的 SHA-256。
+- 剧集/季的 SortOrder 默认等于集号/季号，用户可重排。
+- ProviderIds：TMDb 电影与剧集都用 `"Tmdb"`；MetaTube 为 `"MetaTube": "provider:id"`。
+
 ### Jellyfin 映射（Backend）
 - Library → CollectionFolder（View）。Category 只决定 CollectionType（Video→movies/tvshows 由内容判断，Music→music，Photo→photos，Mixed→mixed）。
 - Item.Kind：Collection 含 Session → Series/Season；Library 直属 Video → Movie；Session 下 Video → Episode（IndexNumber = 同级 Video 的序号）；Collection 直属 Video → Movie（BoxSet 子项）。
+- 补充（Backend 实现）：不含 Session 的 Collection 在库根为 BoxSet、嵌套时为 Folder；不在 Collection 下的 Session 为 Folder；Session 外的 Image/Audio 为 Photo/Audio；Mixed 库 CollectionType 为 null（Kotlin SDK 无 mixed）；字幕以 External 流提供，不进 master playlist。
 - Session 下的 Image / Audio：**Jellyfin 兼容接口不返回**（手机/TV 回退为只显示视频的 Season）；扩展 API 返回完整内容。
 - 播放：`/Items/{id}/PlaybackInfo` 返回单一 HLS 源；`/Videos/{id}/master.m3u8` 由 VideoRendition/AudioTrack/SubtitleTrack 生成，media playlist 与文件走 S3 预签名或代理。
 
@@ -247,7 +260,8 @@ CREATE TABLE Trickplay (                           -- 进度条缩略图（拼�
 响应约定（Web 已按此实现）：
 - Library.id 与 Jellyfin CollectionFolder id 相同（比较时忽略大小写和连字符）。
 - children 返回 `{items:[{id, kind, name, sortOrder, overview?, duration?(ms), images:[{type, imageId}]}]}`。
-- `/images/{id}` 也接受 `?api_key=`（`<img>` 无法带请求头）。
+- 所有 `/dousha/v1` 请求都接受 `?api_key=` / `?ApiKey=`（`<img>` 无法带请求头）。
+- 返回的 id 为 Jellyfin "N" 格式（32 位十六进制，无连字符）；另带 jellyfinType、width/height、userData、indexNumber。
 - Jellyfin `SortBy=Default` = 按 SortOrder 升序。
 - Session 内音频可通过普通 Jellyfin Items / PlaybackInfo 接口按 id 播放（只是不出现在列表里）。
 
