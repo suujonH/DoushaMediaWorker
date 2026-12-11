@@ -16,10 +16,16 @@
 
 ## 2. 文件级流程（视频）
 
-1. **拖入**：MediaCenter 计算 SHA-256（大小+修改时间相同则跳过）、ffprobe、读包分析（码率、可变帧率、**每秒码率**）、隔行检测（声明隔行时用 idet 抽样 500 帧，隔行帧 ≥2% 记为隔行 → plan.deinterlace）、HDR（color_transfer 为 PQ/HLG → plan.tonemapHdr）、提取内嵌图片。已登记文件缺少后加的检测项（Interlaced 为空）时，再次添加会重新分析。信息写本地 `resource.db`。文件由本地持有（工作目录）。
-2. **编辑（可选，流程化）**：编辑元数据（MediaCenter 元数据面板按 文件/视频/音频/额外数据 分组，直接修改：视频语言、音轨语言/标题/默认、字幕语言/标题，以及「额外数据」里的文件标签（标题、发行商、注释等，可添加、删除自定义字段）；存入 `MediaEdit` 覆盖原值，不改原片、Sha256 不变，发布 catalog 时套用到音轨/字幕，文件标题用作未分类条目名，发行商和其他标签写进 Item.Extra）、删除音轨、去广告（无损剪切）、去水印（LTX 等模型流程，先留接口与任务骨架）、字幕处理（校对、生成、时间轴对齐）。编辑产生新文件 = 新 Sha256，旧记录删旧插新（见 resource.db 约定）。
+1. **拖入**：MediaCenter 计算 SHA-256（大小+修改时间相同则跳过）、ffprobe、读包分析（码率、可变帧率、**每秒码率**）、隔行检测（声明隔行时用 idet 抽样 500 帧，隔行帧 ≥2% 记为隔行 → plan.deinterlace）、HDR（color_transfer 为 PQ/HLG → plan.tonemapHdr）、提取内嵌图片。已登记文件缺少后加的检测项（Interlaced 为空）时，再次添加会重新分析。信息写本地 `resource.db`，拖入文件的本地路径记在 `File.LocalPath`（不显示，供之后优先使用本地资源）。读取时本地有原片用本地，没有直接读 NAS 归档；工作目录只放编辑时需要完整下载的文件。
+2. **编辑（可选，流程化）**：编辑元数据（MediaCenter 元数据面板按 文件/视频/音频/字幕/额外数据 分组，可改无需重新编码的内容：视频语言、音轨语言/标题/默认/强制、字幕语言/标题/默认/强制/听障，以及「额外数据」里的文件标签（标题、发行商、注释等，可添加、删除自定义字段）。修改先暂存，Ctrl+S 保存时无损重封装写进文件（TS 转 MKV），同时更新本地原片（旧文件进回收站）与 NAS 归档，不上传分发桶；文件因此得到新 Sha256，resource.db 各表改指新 Sha256，未完成的任务回到待确认。需要重新编码的输出设置（编码、码率、保留/丢弃轨道等）在「转码设置」窗口编辑，存 `MediaEdit`，随文件改名保留。发布 catalog 时文件标题用作未分类条目名，发行商和其他标签写进 Item.Extra）、删除音轨、去广告（无损剪切）、去水印（LTX 等模型流程，先留接口与任务骨架）、字幕处理（校对、生成、时间轴对齐）。编辑产生新文件 = 新 Sha256，旧记录删旧插新（见 resource.db 约定）。
 3. **选择码率**：用户选定阶梯（分辨率×编码×CRF/上限）后，加入转码列表。允许先转码，之后再分类、归档、入库。
-4. **确认编码**：复制原始文件到 **NAS 归档目录**（永久，SHA-256 校验）并上传 **S3 分发桶**（临时）。工作目录里程序自己的副本随后删除；用户拖入的原片默认保留，设置「归档后删除原片」开启时，经校验后删除（相当于移动到 NAS）。MediaCenter 里选中任务只读数据库显示元数据，播放时才打开文件：本地原片优先，没有则读 NAS 副本。
+4. **任务阶段**：每个转码任务分五个阶段，各自记录状态（未开始/进行中/暂停/完成/失败）与进度（`JobStage` 表）。失败不自动重试，由用户点该阶段重试；进行中的阶段可暂停、继续。
+   - **归档**：加入转码列表即开始复制到 **NAS 归档目录**（永久，SHA-256 命名，大小一致视为已归档）。不阻塞后续阶段。
+   - **已确认**（确认编码）：转码设置与编辑（去广告、去水印等）已定稿，Worker 可以领取。
+   - **分发桶**：源文件上传到 **S3 分发桶**（临时）。设置「自动上传分发桶」开启时加入即上传，否则确认时上传，也可手动上传。已确认且已上传才进入 Worker 队列（排队不算开始）。
+   - **转码**：Worker 领取到下载、转码、合并。
+   - **资源处理**：Worker 上传 HLS 到媒体桶并上报完成，MediaCenter 登记产物、更新本地库。
+   用户拖入的原片永不自动删除；工作目录里程序自己的副本在归档与分发桶都完成后删除。MediaCenter 里选中任务只读数据库显示元数据，播放时才打开文件：本地原片优先，没有则读 NAS 副本。
    - 本地没有文件而需要再编辑时：从 NAS 下载 → 修改 → 覆盖 NAS 归档 → 重新加入转码列表。
 5. **分发**：Worker 轮询领取任务，按计划转码并上传产物，上报清单。
 6. **收尾**：完成或失败后，删除 S3 分发桶里的源文件；NAS 归档保留。
@@ -35,7 +41,7 @@
 
 | 库 | 所在 | 内容 |
 | --- | --- | --- |
-| `resource.db`（本地管理库） | MediaCenter 运行目录；结构随仓库提交，输出为 `schema/resource.db` 模板，启动时缺失则复制、user_version 变大则按同名列搬迁旧数据（旧文件留作 `resource.v{n}.db`） | 只供管理用：File / FileDerivation / MediaInfo / AudioInfo / SubtitleInfo / ImageInfo / Chapter、MediaEdit（用户改过的元数据）、每秒码率、转码记录与错误、媒体库（Library / Item / ItemFile / ItemImage，发布时转成 §6）、VMAF、原图缩略图、任务 |
+| `resource.db`（本地管理库） | MediaCenter 运行目录；结构随仓库提交，输出为 `schema/resource.db` 模板，启动时缺失则复制、user_version 变大则按同名列搬迁旧数据（旧文件留作 `resource.v{n}.db`） | 只供管理用：File / FileDerivation / MediaInfo / AudioInfo / SubtitleInfo / ImageInfo / Chapter、MediaEdit（转码输出设置）、每秒码率、转码记录与错误、转码阶段（JobStage）、媒体库（Library / Item / ItemFile / ItemImage，发布时转成 §6）、VMAF、原图缩略图、任务、日志（Log，每次运行的全部日志，界面只显示本次） |
 | `catalog.db`（后台库） | MediaCenter 生成，发布到 Backend | 播放时需要的一切；结构见 §6。Backend 只读，整体替换 |
 
 Backend 自己另有 `state.db`（用户、登录令牌、播放进度、收藏），不随 catalog 替换。
@@ -48,11 +54,12 @@ Backend 自己另有 `state.db`（用户、登录令牌、播放进度、收藏�
 - `POST /jobs/claim {freeSlots}` → `200 Job` 或 `204`（Worker 每 10 秒或空闲即调）。
 - `POST /jobs/{id}/progress {phase: Downloading|Transcoding|Merging|Uploading, percent, speed?}`。
 - `POST /jobs/{id}/complete {manifest}`；`POST /jobs/{id}/fail {error, log?}`。
-- 任务 30 分钟无心跳/进度即收回，可重新分配。
+- 任务 30 分钟无心跳/进度即收回，标为失败（不自动重新分配，由用户重试）。
 - progress/complete/fail 在任务已不属于该 Worker（取消或收回）时返回 409；阶段无效或 manifest 的 sha 不符返回 400；令牌无效 401。
-- 心跳中缺少某个已领取超过 2 分钟的任务 = Worker 重启，任务重新排队。
+- 心跳中缺少某个已领取超过 2 分钟的任务 = Worker 重启，任务标为失败（Worker 失联）。`fail` 同样不自动重试。
+- 用户暂停转码/资源处理时，任务收回，Worker 之后的 progress/complete 得到 409，应停止该任务；继续时重新排队。
 - `Job.output.forcePathStyle`（bool）；AWS 时 `endpoint` 为 null；`sessionToken` 目前恒为 null。
-- 任务状态在 MediaCenter 内另有 Pending（待确认编码）。
+- 任务状态在 MediaCenter 内另有 Pending（未确认或已暂停）；各阶段细节见 §2 第 4 步。
 
 ```jsonc
 // Job
