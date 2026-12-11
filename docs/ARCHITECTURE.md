@@ -17,7 +17,7 @@
 ## 2. 文件级流程（视频）
 
 1. **拖入**：MediaCenter 计算 SHA-256（大小+修改时间相同则跳过）、ffprobe、读包分析（码率、可变帧率、**每秒码率**）、隔行检测（声明隔行时用 idet 抽样 500 帧，隔行帧 ≥2% 记为隔行 → plan.deinterlace）、HDR（color_transfer 为 PQ/HLG → plan.tonemapHdr）、提取内嵌图片。已登记文件缺少后加的检测项（Interlaced 为空）时，再次添加会重新分析。信息写本地 `resource.db`。文件由本地持有（工作目录）。
-2. **编辑（可选，流程化）**：编辑元数据（MediaCenter 元数据面板按 文件/视频/音频/额外数据 分组，直接修改：视频语言、音轨语言/标题/默认、字幕语言/标题，以及「额外数据」里的文件标签（标题、发行商、注释等，可添加自定义字段）；存入 `MediaEdit` 覆盖原值，不改原片、Sha256 不变，发布 catalog 时套用到音轨/字幕，文件标题用作未分类条目名）、删除音轨、去广告（无损剪切）、去水印（LTX 等模型流程，先留接口与任务骨架）、字幕处理（校对、生成、时间轴对齐）。编辑产生新文件 = 新 Sha256，旧记录删旧插新（见 resource.db 约定）。
+2. **编辑（可选，流程化）**：编辑元数据（MediaCenter 元数据面板按 文件/视频/音频/额外数据 分组，直接修改：视频语言、音轨语言/标题/默认、字幕语言/标题，以及「额外数据」里的文件标签（标题、发行商、注释等，可添加、删除自定义字段）；存入 `MediaEdit` 覆盖原值，不改原片、Sha256 不变，发布 catalog 时套用到音轨/字幕，文件标题用作未分类条目名，发行商和其他标签写进 Item.Studios / Item.Extra）、删除音轨、去广告（无损剪切）、去水印（LTX 等模型流程，先留接口与任务骨架）、字幕处理（校对、生成、时间轴对齐）。编辑产生新文件 = 新 Sha256，旧记录删旧插新（见 resource.db 约定）。
 3. **选择码率**：用户选定阶梯（分辨率×编码×CRF/上限）后，加入转码列表。允许先转码，之后再分类、归档、入库。
 4. **确认编码**：复制原始文件到 **NAS 归档目录**（永久，SHA-256 校验）并上传 **S3 分发桶**（临时）。工作目录里程序自己的副本随后删除；用户拖入的原片默认保留，设置「归档后删除原片」开启时，经校验后删除（相当于移动到 NAS）。MediaCenter 里选中任务只读数据库显示元数据，播放时才打开文件：本地原片优先，没有则读 NAS 副本。
    - 本地没有文件而需要再编辑时：从 NAS 下载 → 修改 → 覆盖 NAS 归档 → 重新加入转码列表。
@@ -109,7 +109,7 @@ Worker 补充：409/404/410 = 丢弃任务，401 = 重新注册；心跳列出�
 
 ## 6. catalog.db 结构（MediaCenter 生成，Backend 只读）
 
-时间为 Unix 毫秒；JSON 列为文本。`PRAGMA user_version` = catalog 结构版本（当前 1）。
+时间为 Unix 毫秒；JSON 列为文本。`PRAGMA user_version` = catalog 结构版本（当前 2；Backend 也读 1，没有 Item.Extra）。
 
 ```sql
 CREATE TABLE CatalogInfo (Key TEXT NOT NULL PRIMARY KEY, Value TEXT NOT NULL) WITHOUT ROWID;
@@ -139,6 +139,7 @@ CREATE TABLE Item (
     Studios      TEXT,                             -- JSON 数组
     People       TEXT,                             -- JSON [{name, role, type}]
     ProviderIds  TEXT,                             -- JSON {"Tmdb": "...", "MetaTube": "..."}
+    Extra        TEXT,                             -- JSON [{name, value}]：源文件的发行商和用户在「额外数据」里设置的字段（v2）
     DateCreated  INTEGER NOT NULL,
     DateModified INTEGER NOT NULL
 ) WITHOUT ROWID;
@@ -239,6 +240,7 @@ CREATE TABLE Trickplay (                           -- 进度条缩略图（拼�
 - 没有 Primary 图片的视频条目，入库时自动设默认海报：视频内嵌封面，没有则截取第一帧（去隔行、方形像素）。之后可在条目编辑里改选：引用视频内的图片（封面或其他内嵌图片，直接引用同一文件），或上传图片（视频外的图片或视频截图都按上传处理，不与视频建立关联）。MediaCenter 转码列表的预览图同样是「封面，否则第一帧」，缓存在 cache/frames。
 - 剧集/季的 SortOrder 默认等于集号/季号，用户可重排。
 - ProviderIds：TMDb 电影与剧集都用 `"Tmdb"`；MetaTube 为 `"MetaTube": "provider:id"`。
+- 文件标签：发行商（用户修改过的值，否则片源自带的值）并入 Item.Studios（Jellyfin 客户端显示为工作室）；Item.Extra 依次是发行商和用户设置过的其他字段（不含标题，已删除的不写），名称用 MediaCenter 显示的中文名，自定义字段用用户起的名字。
 
 ### Jellyfin 映射（Backend）
 - Library → CollectionFolder（View）。Category 只决定 CollectionType（Video→movies/tvshows 由内容判断，Music→music，Photo→photos，Mixed→mixed）。
@@ -251,7 +253,7 @@ CREATE TABLE Trickplay (                           -- 进度条缩略图（拼�
 
 前缀 `/dousha/v1`，鉴权同 Jellyfin 令牌（`Authorization: MediaBrowser Token="..."` 或 `X-Emby-Token`）。
 - `GET /libraries` → [{id, name, category, sortOrder}]
-- `GET /items/{id}` → 完整项目（含 kind、子项数）
+- `GET /items/{id}` → 完整项目（含 kind、子项数、extra: [{name, value}]）
 - `GET /items/{id}/children?kinds=&sort=` → 子项（含 Image/Audio，按 sortOrder）
 - `GET /images/{imageId}` → 图片字节（长缓存）
 - `GET /items/{id}/media` → 播放信息（master URL、音轨、字幕、章节、trickplay）
