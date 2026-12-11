@@ -236,7 +236,7 @@ CREATE TABLE Trickplay (                           -- 进度条缩略图（拼�
 - 只发布可播放内容：Video/Audio 需源文件已完成转码，Image 需原图在缓存中；没有可发布子项的 Collection/Session 不写入。
 - 未进任何库的已转码视频放进「未分类」库；全部入库后该库消失。
 - 图片按最长边缩放：海报等条目图片 1280，Image 条目本身的图片 2560；已是 JPEG/PNG/WebP 且够小则原样。输出 JPEG（透明时 WebP），`Image.Id` = 输出字节的 SHA-256。
-- 没有 Primary 图片的视频条目，入库时自动截取 10% 处（最多 5 分钟）的画面作 Primary（去隔行、方形像素）。
+- 没有 Primary 图片的视频条目，入库时自动设默认海报：视频内嵌封面，没有则截取第一帧（去隔行、方形像素）。之后可在条目编辑里改选：引用视频内的图片（封面或其他内嵌图片，直接引用同一文件），或上传图片（视频外的图片或视频截图都按上传处理，不与视频建立关联）。MediaCenter 转码列表的预览图同样是「封面，否则第一帧」，缓存在 cache/frames。
 - 剧集/季的 SortOrder 默认等于集号/季号，用户可重排。
 - ProviderIds：TMDb 电影与剧集都用 `"Tmdb"`；MetaTube 为 `"MetaTube": "provider:id"`。
 
