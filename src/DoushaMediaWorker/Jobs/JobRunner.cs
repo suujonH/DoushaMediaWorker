@@ -10,7 +10,7 @@ using DoushaMediaWorker.Storage;
 namespace DoushaMediaWorker.Jobs;
 
 /// <summary>Runs one job end to end: download, transcode, merge, upload, report, clean up.</summary>
-public sealed class JobRunner(DispatchClient dispatch, HttpClient downloadHttp, FfmpegPaths ffmpeg)
+public sealed class JobRunner(DispatchClient dispatch, HttpClient downloadHttp, FfmpegPaths ffmpeg, PendingCompletions pending)
 {
     public const string JobFile = "job.json";
     const string UploadedFile = "uploaded.json";
@@ -57,9 +57,8 @@ public sealed class JobRunner(DispatchClient dispatch, HttpClient downloadHttp, 
                 await s3.UploadAsync(ManifestBuilder.KeyOf(job.Output.Prefix, result.OutDir, manifestPath), manifestPath, null, ct).ConfigureAwait(false);
 
             await reporter.FlushAsync().ConfigureAwait(false);
-            await dispatch.CompleteAsync(job.Id, manifest, stopping).ConfigureAwait(false);
-            Log.Info($"任务 {job.Id} 完成");
-            Delete(jobDir);
+            if (await pending.CompleteAsync(job, jobDir, manifest, stopping).ConfigureAwait(false)) Log.Info($"任务 {job.Id} 完成");
+            else Log.Warn($"任务 {job.Id} 已完成，等待 MediaCenter 确认");
         }
         catch (JobGoneException)
         {
@@ -87,6 +86,18 @@ public sealed class JobRunner(DispatchClient dispatch, HttpClient downloadHttp, 
             catch (Exception report) when (report is not OperationCanceledException)
             {
                 Log.Warn("上报失败时出错", report);
+                if (Transport.IsUnreachable(report, stopping) && pending.Report is { } backend)
+                {
+                    try
+                    {
+                        await backend.FailAsync(job.Id, new ReportFailRequest(job.Output.Prefix, e.Message, log), stopping).ConfigureAwait(false);
+                        Log.Info($"MediaCenter 无法连接，已把任务 {job.Id} 的失败交给后端");
+                    }
+                    catch (Exception remote) when (remote is not OperationCanceledException)
+                    {
+                        Log.Warn("向后端上报失败时出错", remote);
+                    }
+                }
             }
 
             // Network trouble keeps the segments for a retry; a broken source or plan does not.

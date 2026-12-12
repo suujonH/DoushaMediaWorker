@@ -171,7 +171,7 @@ public sealed record HeartbeatRequest(int Slots, IReadOnlyList<string> Running, 
 
 public sealed record HeartbeatResponse(WorkerSettings? Settings);
 
-public sealed record WorkerSettings(int? MaxSlots, int? CpuLimit);
+public sealed record WorkerSettings(int? MaxSlots, int? CpuLimit, string? ReportUrl = null);
 
 public sealed record ClaimRequest(int FreeSlots);
 
@@ -182,3 +182,11 @@ public sealed record ProgressRequest(JobPhase Phase, double Percent, double? Spe
 public sealed record CompleteRequest(Manifest Manifest);
 
 public sealed record FailRequest(string Error, string? Log = null);
+
+// ---- Remote report (backend /report/v1, used when MediaCenter is unreachable) ----
+
+public sealed record ReportCompleteRequest(string Prefix, Manifest Manifest);
+
+public sealed record ReportFailRequest(string Prefix, string Error, string? Log);
+
+public sealed record ReportResponse(long Seq);

@@ -65,6 +65,17 @@ public class ProtocolTests
     }
 
     [Fact]
+    public void Heartbeat_SettingsReportUrl_OptionalAndNullable()
+    {
+        var with = JsonSerializer.Deserialize<HeartbeatResponse>("""{"settings":{"maxSlots":1,"cpuLimit":null,"reportUrl":"https://b.example"}}""", Json.Options)!;
+        Assert.Equal("https://b.example", with.Settings!.ReportUrl);
+        var without = JsonSerializer.Deserialize<HeartbeatResponse>("""{"settings":{"maxSlots":1,"cpuLimit":50}}""", Json.Options)!;
+        Assert.Null(without.Settings!.ReportUrl);
+        var nulled = JsonSerializer.Deserialize<HeartbeatResponse>("""{"settings":{"reportUrl":null}}""", Json.Options)!;
+        Assert.Null(nulled.Settings!.ReportUrl);
+    }
+
+    [Fact]
     public void Options_CommandLineOverlaysAndPersists()
     {
         var dir = Directory.CreateTempSubdirectory().FullName;

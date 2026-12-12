@@ -27,6 +27,9 @@ public sealed class WorkerOptions
     public string? WorkerId { get; set; }
     public string? Token { get; set; }
 
+    /// <summary>Backend report address, written from the heartbeat response.</summary>
+    public string? ReportUrl { get; set; }
+
     [JsonIgnore]
     public static string BaseDir => AppContext.BaseDirectory;
 

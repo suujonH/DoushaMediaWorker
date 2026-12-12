@@ -19,6 +19,7 @@ public sealed class WorkerHost(WorkerOptions options, string configPath, FfmpegP
     readonly SemaphoreSlim wake = new(0);
     readonly SemaphoreSlim registerGate = new(1, 1);
     int? serverSlots;
+    PendingCompletions pending = null!;
 
     string JobsRoot => Path.Combine(options.EffectiveWorkDir, "jobs");
 
@@ -30,7 +31,12 @@ public sealed class WorkerHost(WorkerOptions options, string configPath, FfmpegP
     public async Task<bool> RunAsync(CancellationToken stopping)
     {
         var dispatch = new DispatchClient(apiHttp, options.Server!) { Token = options.Token };
-        var runner = new JobRunner(dispatch, downloadHttp, ffmpeg);
+        pending = new PendingCompletions(dispatch,
+            () => !string.IsNullOrEmpty(options.ReportUrl) && !string.IsNullOrEmpty(options.Token)
+                ? new ReportClient(apiHttp, options.ReportUrl, options.Token)
+                : null,
+            JobsRoot);
+        var runner = new JobRunner(dispatch, downloadHttp, ffmpeg, pending);
         ProcessRunner.CpuLimit = options.CpuLimit;
         Directory.CreateDirectory(JobsRoot);
         if (options.KeepAwake) SleepGuard.Start(() => Busy);
@@ -46,8 +52,10 @@ public sealed class WorkerHost(WorkerOptions options, string configPath, FfmpegP
         Log.Info($"Worker {options.EffectiveName} 已连接 {options.Server}，槽位 {Slots}，版本 {Updater.CurrentVersion}");
 
         PurgeStale();
+        pending.Restore();
         ResumeLocalJobs(runner, stopping);
         _ = HeartbeatLoopAsync(dispatch, stopping);
+        _ = RetryLoopAsync(stopping);
 
         while (!stopping.IsCancellationRequested)
         {
@@ -121,7 +129,7 @@ public sealed class WorkerHost(WorkerOptions options, string configPath, FfmpegP
         foreach (var dir in Directory.EnumerateDirectories(JobsRoot))
         {
             var file = Path.Combine(dir, JobRunner.JobFile);
-            if (!File.Exists(file)) continue;
+            if (!File.Exists(file) || File.Exists(Path.Combine(dir, PendingCompletions.CompleteFile))) continue;
             try
             {
                 var job = JsonSerializer.Deserialize<Job>(File.ReadAllText(file), Json.Options);
@@ -142,6 +150,8 @@ public sealed class WorkerHost(WorkerOptions options, string configPath, FfmpegP
         foreach (var dir in Directory.EnumerateDirectories(JobsRoot))
         {
             if (DateTime.UtcNow - Directory.GetLastWriteTimeUtc(dir) < TimeSpan.FromDays(3)) continue;
+            // A finished upload waiting to be confirmed must survive a long MediaCenter outage.
+            if (File.Exists(Path.Combine(dir, "complete.json"))) continue;
             try
             {
                 Directory.Delete(dir, true);
@@ -160,7 +170,7 @@ public sealed class WorkerHost(WorkerOptions options, string configPath, FfmpegP
             try
             {
                 var response = await dispatch.HeartbeatAsync(
-                    new HeartbeatRequest(Slots, running.Keys.ToList(), HostProbe.Read(), Updater.CurrentVersion), stopping).ConfigureAwait(false);
+                    new HeartbeatRequest(Slots, running.Keys.Union(pending.JobIds).ToList(), HostProbe.Read(), Updater.CurrentVersion), stopping).ConfigureAwait(false);
                 if (response?.Settings is { } settings)
                 {
                     if (settings.MaxSlots is > 0 && settings.MaxSlots != serverSlots)
@@ -174,6 +184,13 @@ public sealed class WorkerHost(WorkerOptions options, string configPath, FfmpegP
                     {
                         ProcessRunner.CpuLimit = Math.Clamp(cpu, 10, 100);
                         Log.Info($"服务器设定 CPU 上限 {ProcessRunner.CpuLimit}%");
+                    }
+
+                    if (settings.ReportUrl != options.ReportUrl)
+                    {
+                        options.ReportUrl = settings.ReportUrl;
+                        options.Save(configPath);
+                        Log.Info(settings.ReportUrl is null ? "后端报告地址已清除" : $"后端报告地址 {settings.ReportUrl}");
                     }
                 }
             }
@@ -194,6 +211,27 @@ public sealed class WorkerHost(WorkerOptions options, string configPath, FfmpegP
             catch (OperationCanceledException)
             {
                 return;
+            }
+        }
+    }
+
+    /// <summary>Retries delivering finished results to MediaCenter once a minute.</summary>
+    async Task RetryLoopAsync(CancellationToken stopping)
+    {
+        while (!stopping.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(60), stopping).ConfigureAwait(false);
+                await pending.RetryAllAsync(stopping).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception e)
+            {
+                Log.Warn("重试提交任务结果失败", e);
             }
         }
     }
