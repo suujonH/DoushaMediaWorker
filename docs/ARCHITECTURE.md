@@ -1,15 +1,15 @@
 # DoushaMedia 总体设计（2026-12-11 起草，所有 DoushaMedia* 子项目共用）
 
-本文件是各子项目的共同约定。改动跨项目契约（调度协议、产物清单、catalog.db 结构、Backend 扩展 API）时，必须同步更新本文件。
+本文件是各子项目的共同约定。改动跨项目契约（调度协议、产物清单、同步协议、远端报告、Backend 扩展 API；旧 catalog.db 结构仅作遗留）时，必须同步更新本文件。
 参考代码：`E:\prj\DoushaMedia\refRepo`（Jellyfin 全家、metatube-community）。旧实现：`E:\prj\dousha-media`（admin-tools、worker、jellyfin 分支、plans），只参考流程，不照搬。
 
 ## 1. 组件与职责
 
 | 项目 | 技术 | 职责 |
 | --- | --- | --- |
-| DoushaMediaCenter | .NET 10 + Avalonia，Windows 桌面 | 管理端全部：拖入、分析、编辑、码率选择、归档上传、**转码任务分发服务器**、结果登记、缩略图、VMAF、媒体库与刮削、生成 catalog.db 并发布给 Backend、MCP 服务 |
-| DoushaMediaWorker | .NET 10 控制台，win-x64 / linux-x64 | 只做转码：轮询 MediaCenter 领任务 → 从预签名 URL 下载源（归档对象或暂存 `source/<sha256>`）→ 转码 → 上传产物到 MediaCenter 指定的流媒体存储 → 上报文件清单。自更新（GitHub Release 轮询） |
-| DoushaMediaBackend | .NET 10 ASP.NET Core，Linux/Docker | 播放服务：只读 catalog.db，提供 **Jellyfin 兼容 API（只到播放为止，不含管理端）**，加上 Web 用的扩展 API。不刮削、不实时转码 |
+| DoushaMediaCenter | .NET 10 + Avalonia，Windows 桌面 | 管理端全部：拖入、分析、编辑、码率选择、归档上传、**转码任务分发服务器**、结果登记、缩略图、VMAF、媒体库与刮削、把同步表推送给 Backend（§10）、一键部署 Cloudflare Worker（§12）、MCP 服务 |
+| DoushaMediaWorker | .NET 10 控制台，win-x64 / linux-x64 | 只做转码：轮询 MediaCenter 领任务 → 从预签名 URL 下载源（归档对象或暂存 `source/<sha256>`）→ 转码 → 上传产物到 MediaCenter 指定的流媒体存储 → 上报文件清单；MediaCenter 不可达时把结果交给 Backend（§11）。自更新（GitHub Release 轮询） |
+| DoushaMediaBackend | `server/`：TypeScript（零依赖，自写路由），Cloudflare Worker + D1 + KV，或 Node + SQLite（`node:sqlite`） | 播放服务：读 MediaCenter 同步来的表（§3、§10），提供 **Jellyfin 兼容 API（只到播放为止，不含管理端）**、Web 用的扩展 API `/dousha/v1`、同步 `/sync/v1`、远端报告 `/report/v1`、存储代理 `/media/…`，并托管 Web（`/web/`）。不刮削、不实时转码。**遗留**：旧的 .NET 10 版本（读 `catalog.db`，§6）暂留在仓库中，是否退役待用户决定 |
 | DoushaMediaWeb | jellyfin-vue 分支（Vue 3 + Vite） | Web 客户端：Jellyfin 能力 + Dousha 扩展（Session 内图片/音乐、分类与子资源排序） |
 
 不再存在：旧的 Jellyfin 分支服务器、AdminTools、Worker 内的 VMAF/缩略图、归档桶/转码桶之分（统一为“归档目录”）、Request 同步数据库。
@@ -36,8 +36,8 @@
 | 替换（编辑窗口 / 删除属性） | MediaCenter | 任何状态都可以：停掉本地归档/上传，运行中的任务收回（409）并清理部分产物；旧归档移到 `.replaced/` 回收站，新内容写到同一命名位置；`FileRekey` 迁到新 sha（`Uid`、`OutputId`、条目都跟着走）；旧产物继续提供播放；没有未完成任务时自动加一个 Pending 任务（仍需用户确认编码）。新产物完成 → 旧产物与回收站清理。 |
 | 缩略图（用户手动开始） | MediaCenter | 通过 HTTP Range 拉取 HLS 产物截取原图，原图存本地 `resource.db`，按设置缩小后存进 catalog.db。 |
 | VMAF（按需） | MediaCenter | 下载产物自行计算，永久保存在本地 `resource.db`。 |
-| 发布 | MediaCenter | 媒体库、刮削信息、产物信息变更后自动去抖发布：旧 Backend 为生成 catalog.db 并上传（§6）；新后端为同步协议（§10，服务端为第 6 阶段，尚未实现）。 |
-| 断连 | — | 归档存储不可达：归档/上传阶段失败，用户重试；转码 Worker 失联：沿用 §4 的失联规则；远端不可达：变更留在 `ChangeLog`，重连后续推；另一台 MediaCenter 持有租约：只显示状态，不推送。 |
+| 发布 | MediaCenter | 媒体库、刮削信息、产物信息变更后，由 `SyncService` 按同步协议（§10）把同步表推送给 Backend（图片先上传到默认流媒体存储，§5）。旧 C# Backend 的「生成 catalog.db 并上传」（§6）为遗留。 |
+| 断连 | — | 归档存储不可达：归档/上传阶段失败，用户重试；转码 Worker 失联：沿用 §4 的失联规则；远端不可达：变更留在 `ChangeLog`，重连后续推；MediaCenter 不可达时，转码 Worker 把完成/失败结果交给 Backend（§11），MediaCenter 下次同步时拉取并落地；另一台 MediaCenter 持有租约：只显示状态，不推送。 |
 | 启动 | MediaCenter | 继续未完成的任务；`PurgeService` 处理到期清理；`ArchiveOrganizer` 把命名不符的归档改名。 |
 
 - 本地没有文件而需要再编辑时：从归档存储下载 → 修改 → 按替换流程写回归档 → 重新加入转码列表。MediaCenter 里选中任务只读数据库显示元数据，播放时才打开文件：本地原片优先，没有则读归档副本。
@@ -53,9 +53,9 @@
 | 库 | 所在 | 内容 |
 | --- | --- | --- |
 | `app.db`（MediaCenter 库，与媒体无关） | MediaCenter 运行目录 | `Setting`（pipeline / app / mcp 三份设置的 JSON，密钥为 `dpapi:` 前缀的 DPAPI 字符串）、`Storage`（存储表，含外部访问配置，见 §5）、`Worker`（转码 Worker 注册表）、`Log`（每次运行的全部日志，界面只显示本次）。窗口与界面状态（`ui.json`、`layout.json`）仍是文件 |
-| `resource.db`（媒体资源库，本地权威） | MediaCenter 运行目录 | 同步的表（见下）+ 本地专用表：`TranscodeJob`、`JobStage`（转码任务与阶段，按文件 sha 关联，替换时随文件改键）、`ChangeLog`、`SyncState`、`PendingPurge`（待清理的对象 / 前缀，带到期时间）；另有 FileDerivation、每秒码率、原图缩略图、VMAF 等只供管理用的数据 |
-| 远端（D1 或 SQLite，Cloudflare Worker 持有） | 以后的后端 | 与 `resource.db` 同一份同步表定义（本地专用列为 NULL），不含触发器与本地专用表；只接受 1 个 MediaCenter（租约），见 §10 |
-| `catalog.db`（后台库，旧 Backend 用） | MediaCenter 生成，发布到 Backend | 播放时需要的一切；结构见 §6。Backend 只读，整体替换 |
+| `resource.db`（媒体资源库，本地权威） | MediaCenter 运行目录 | 同步的表（见下）+ 本地专用表：`TranscodeJob`、`JobStage`（转码任务与阶段，按文件 sha 关联，替换时随文件改键）、`ChangeLog`、`SyncState`、`PendingPurge`（待清理的对象 / 前缀，带到期时间）、`ImageUpload`（已上传到流媒体存储的图片记录，v15）；另有 FileDerivation、每秒码率、原图缩略图、VMAF 等只供管理用的数据 |
+| 远端（D1 或 SQLite，Backend 持有） | Cloudflare Worker / Node 进程 | 12 个同步表，列与 `resource.db` 相同（本地专用列为 NULL），**无类型、无外键、无触发器**（每表 `WITHOUT ROWID`，主键同本地）；另有同列无主键的暂存表 `Snap_<表>`（快照用）、`SyncMeta`（`AppliedSeq`、`SchemaVersion`、`CatalogVersion`、`LastSyncAt` 等）、`SyncLease`、`RemoteChange`（远端报告等待 MediaCenter 拉取），以及 Jellyfin 用的 `User`、`Token`、`UserData`、`DisplayPreferences`。只接受 1 个 MediaCenter（租约），见 §10 |
+| `catalog.db`（**遗留**，旧 C# Backend 用） | MediaCenter 曾生成并上传 | 结构见 §6；新后端不使用，旧版是否退役待用户决定 |
 
 **同步的表与主键**：`File(Sha256)`、`MediaInfo(Sha256)`、`AudioInfo(Sha256, TrackIndex)`、`SubtitleInfo(Sha256, TrackIndex)`、`ImageInfo(Sha256)`、`Chapter(Sha256, ChapterIndex)`、`MediaEdit(Sha256, Stream, TrackIndex, Field)`、`Library(Id)`、`Item(Id)`、`ItemFile(ItemId, Role)`、`ItemImage(ItemId, Type, Ordinal)`、`TranscodeOutput(Id)`。本地专用列（不推送）：`File.LocalPath`、`File.Imported`、`File.ArchiveStorageId`、`File.ArchivePath`。每个同步表有 insert / update / delete 三个触发器写入 `ChangeLog(Seq, TableName, RowKey, Op)`（File 的 update 触发器只监视 Uid、Size、Mime、OutputId）。
 
@@ -65,16 +65,15 @@
 - `Item.StreamingStorageId`：该媒体单独指定的流媒体存储（空 = 默认流媒体存储）；`Item.Number`：季号等序号，用于归档命名。
 - `TranscodeJob.SourceStorageId / OutputStorageId`：本次任务的源暂存存储与输出存储。
 
-库内任何资源只通过 MediaCenter 修改；MediaCenter 本地为准，断连后重新连上时先拉取远端在断连期间的变更（目前远端没有可写的同步表，为空），再推送本地变更。
+库内任何资源只通过 MediaCenter 修改；MediaCenter 本地为准，断连后重新连上时先拉取远端在断连期间的变更（目前只有转码 Worker 的远端报告 `JobReport`，§11），再推送本地变更。
 
-
-Backend 自己另有 `state.db`（用户、登录令牌、播放进度、收藏），不随 catalog 替换。
+Backend 的用户、登录令牌、播放进度、收藏在远端库的自有表里，不随同步表快照替换。旧 C# Backend 另有 `state.db`（遗留）。
 
 ## 4. 调度协议（MediaCenter ⇄ Worker，HTTP+JSON，Worker 轮询）
 
 - MediaCenter 内嵌 Kestrel，默认 `http://0.0.0.0:8780`，前缀 `/api/dispatch/v1`。JSON 用 camelCase，枚举为字符串。
 - 鉴权：首次 `POST /workers/register {joinSecret, name, host}` → `{workerId, token}`；之后所有请求带 `Authorization: Bearer <token>`。
-- `POST /workers/heartbeat {slots, running:[jobId], host:{cpu, memory, gpu?}, version}` → `{settings:{maxSlots, cpuLimit}}`（每 15 秒）。
+- `POST /workers/heartbeat {slots, running:[jobId], host:{cpu, memory, gpu?}, version}` → `{settings:{maxSlots, cpuLimit, reportUrl}}`（每 15 秒；`reportUrl` 为 Backend 的 `/report/v1` 基址，未配置远端时为空，见 §11）。
 - `POST /jobs/claim {freeSlots}` → `200 Job` 或 `204`（Worker 每 10 秒或空闲即调）。
 - `POST /jobs/{id}/progress {phase: Downloading|Transcoding|Merging|Uploading, percent, speed?}`。
 - `POST /jobs/{id}/complete {manifest}`；`POST /jobs/{id}/fail {error, log?}`。
@@ -85,6 +84,7 @@ Backend 自己另有 `state.db`（用户、登录令牌、播放进度、收藏�
 - `Job.output.endpoint` 是完整 URL（`https://host` 或 `http://host`，由存储的「使用 HTTP」决定）；`Job.output.forcePathStyle`（bool）；`sessionToken` 有则下发。
 - **输出存储与前缀由 MediaCenter 决定**：该媒体单独指定了流媒体存储则用它，否则用默认流媒体存储；前缀为 `media/<jobId>-<attempt>/`（每次领取不同，重新转码不会覆盖正在播放的产物）。Worker 只管往 `output` 里写。
 - 源 URL 是预签名 GET：归档存储是对象存储时直接指向归档对象，否则指向暂存的 `source/<sha256>`。
+- Worker 的 complete/fail 结果先持久化到磁盘（「待完成」），MediaCenter 不可达时重试并改投 `reportUrl`（§11），投递成功后才删除；重启后继续。
 - 任务状态在 MediaCenter 内另有 Pending（未确认或已暂停）；各阶段与目标流程见 §2 第 4、5 步。
 
 ```jsonc
@@ -139,13 +139,14 @@ Worker 补充：409/404/410 = 丢弃任务，401 = 重新注册；心跳列出�
 
 - **类型（Kind）**：`R2`、`Local`（本地目录或 NAS，可为 UNC）、`S3`（Amazon S3 或兼容存储）。Endpoint 只存主机名，协议由 `UseHttp` 决定（下发给 Worker 时拼成完整 URL）。密钥为 DPAPI 字符串，凭据只存在 MediaCenter 设置里，通过任务下发给 Worker。
 - **角色**：0 或 1 个**归档**存储（任何类型，`IsArchive`）；0 或 1 个**默认流媒体**存储（`IsDefaultStreaming`，只能是开启了外部访问的 R2/S3）。本地目录只能做归档（Worker 无法上传到本机目录）。添加存储时若还没有归档存储，自动设为归档。媒体可单独指定流媒体存储（`Item.StreamingStorageId`），否则用默认。
-- **外部访问**（每个存储单独设置）：`AccessMode` = `None`（不提供）/ `Backend`（由 Backend 提供）/ `Worker`（由 Cloudflare Worker 提供，第 6 阶段）；`Delivery` = `Hmac`（签发 HMAC，仅 R2/S3）/ `Proxy`（代理转发）；`HmacTtlSeconds`、`CacheControl`。`None` 时不能作默认流媒体存储。
+- **外部访问**（每个存储单独设置）：`AccessMode` = `None`（不提供）/ `Backend`（由 Backend 提供）/ `Worker`（由 Cloudflare Worker 提供）；`Delivery` = `Hmac`（签发 HMAC，仅 R2/S3）/ `Proxy`（代理转发）；`HmacTtlSeconds`、`CacheControl`。`None` 时不能作默认流媒体存储。
 - **键布局**：
 
 | 内容 | 键 |
 | --- | --- |
 | 归档 | `File.ArchivePath`（对象存储在前面加归档前缀，默认 `archive/`，由存储的 Path 设定） |
 | 源暂存（仅归档在本地目录时） | `source/<sha256>`，在默认流媒体存储中，任务结束即删除 |
+| 图片（MediaCenter 缩小后上传，只在默认流媒体存储） | `images/<sha256>/1280`、`images/<sha256>/2560`（`<sha256>` 为图片字节的 SHA-256；Image 条目本身用 2560） |
 | 转码产物 | `media/<jobId>-<attempt>/`（旧数据为 `media/<sha256>/`，以 `TranscodeOutput.Prefix` 为准） |
 | 回收站 | `.replaced/<旧sha256>.<ext>`（对象存储同样在归档前缀之下） |
 
@@ -158,10 +159,13 @@ Worker 补充：409/404/410 = 丢弃任务，401 = 重新注册；心跳列出�
   - 序号为同级视频的位置（两位）；名称冲突在 DB 内加 ` (2)`。拖入媒体库后由 `ArchiveOrganizer` 移动归档并改 DB，启动时把命名不符的改名。
 - **替换与回收站**：替换文件时旧归档先移到 `.replaced/`，新内容写到同一命名位置；回收站文件在该内容的新产物完成后才清理（延迟清理，到期由 `PurgeService` 每 5 分钟处理 `PendingPurge`，失败按指数退避重试）。被淘汰的旧产物前缀在新产物完成 1 小时后删除；失败/取消/收回的本次输出前缀 10 分钟后删除。
 - **删除存储**：15 秒内测得为空 → 确认后删除；无法连接 → 「无法连接，仍要删除？」；不为空 → 「目录不为空，请先迁移资源。」。删除后清除指向它的 `File.Archive*`。默认不读取目录内容。
-- Backend 用预签名 URL 或代理提供播放（由外部访问设置决定）。
+- **Backend 提供外部访问**：`Delivery = Hmac` 时 Backend 对存储键签发 SigV4 预签名 GET URL 并重定向（TTL 取 `HmacTtlSeconds`，默认 21600 秒；URL 在 Backend 内缓存）；`Proxy` 时发 `/media/<storageId>/<key>?e=<到期秒>&s=<HMAC>`，Backend 用凭据签名后向存储拉取并透传 Range/ETag（`CacheControl` 缺省 `public, max-age=31536000, immutable`）；`/media` 的签名密钥由 `ADMIN_SECRET` 派生。播放列表、产物文件与图片（`/dousha/v1/images/{id}`，`?full=1` 取 2560）都走这一机制。
+- **凭据**：Backend 只收到 `PUT /sync/v1/config` 的公开配置（§10）；密钥由 MediaCenter 写成 Worker 秘密键 `STORAGE_<存储 Id 去掉连字符并大写>`，值为 JSON `{"accessKeyId","secretAccessKey","sessionToken"}`（`sessionToken` 可为 null）。只为 `AccessMode = Worker` 的存储写入；Node 部署时同名环境变量。
 
 
-## 6. catalog.db 结构（MediaCenter 生成，Backend 只读）
+## 6. catalog.db 结构（**遗留**：旧 C# Backend 专用，新后端不使用，待用户决定是否退役）
+
+MediaCenter 曾生成 catalog.db 并 `POST /dousha/v1/catalog` 上传给旧 Backend；新后端没有该接口，直接读同步表（§3），Jellyfin 映射规则（下）仍适用于新后端。
 
 时间为 Unix 毫秒；JSON 列为文本。`PRAGMA user_version` = catalog 结构版本（当前 2；Backend 也读 1，没有 Item.Extra）。
 
@@ -287,10 +291,10 @@ CREATE TABLE Trickplay (                           -- 进度条缩略图（拼�
 ) WITHOUT ROWID;
 ```
 
-### MediaCenter 发布规则
+### MediaCenter 发布规则（图片尺寸、默认海报、Item.Extra 等规则同样适用于同步到新后端的数据）
 - 只发布可播放内容：Video/Audio 需源文件已完成转码，Image 需原图在缓存中；没有可发布子项的 Collection/Session 不写入。
 - 未进任何库的已转码视频放进「未分类」库；全部入库后该库消失。
-- 图片按最长边缩放：海报等条目图片 1280，Image 条目本身的图片 2560；已是 JPEG/PNG/WebP 且够小则原样。输出 JPEG（透明时 WebP），`Image.Id` = 输出字节的 SHA-256。
+- 图片按最长边缩放：海报等条目图片 1280，Image 条目本身的图片 2560；已是 JPEG/PNG/WebP 且够小则原样。输出 JPEG（透明时 WebP），图片 id = 输出字节的 SHA-256。旧 catalog.db 把字节存进 `Image` 表；新方式上传到默认流媒体存储 `images/<sha256>/1280|2560`（§5），后端不在服务端缩放。
 - 没有 Primary 图片的视频条目，入库时自动设默认海报：视频内嵌封面，没有则截取第一帧（去隔行、方形像素）。之后可在条目编辑里改选：引用视频内的图片（封面或其他内嵌图片，直接引用同一文件），或上传图片（视频外的图片或视频截图都按上传处理，不与视频建立关联）。MediaCenter 转码列表的预览图同样是「封面，否则第一帧」，缓存在 cache/frames。
 - 剧集/季的 SortOrder 默认等于集号/季号，用户可重排。
 - ProviderIds：TMDb 电影与剧集都用 `"Tmdb"`；MetaTube 为 `"MetaTube": "provider:id"`。
@@ -303,16 +307,16 @@ CREATE TABLE Trickplay (                           -- 进度条缩略图（拼�
 - Session 下的 Image / Audio：**Jellyfin 兼容接口不返回**（手机/TV 回退为只显示视频的 Season）；扩展 API 返回完整内容。
 - 播放：`/Items/{id}/PlaybackInfo` 返回单一 HLS 源；`/Videos/{id}/master.m3u8` 由 VideoRendition/AudioTrack/SubtitleTrack 生成，media playlist 与文件走 S3 预签名或代理。
 
-## 7. Backend 扩展 API（给 DoushaMediaWeb）
+## 7. Backend 扩展 API（给 DoushaMediaWeb；新后端与旧 Backend 共有，`POST /catalog` 仅旧版）
 
 前缀 `/dousha/v1`，鉴权同 Jellyfin 令牌（`Authorization: MediaBrowser Token="..."` 或 `X-Emby-Token`）。
 - `GET /libraries` → [{id, name, category, sortOrder}]
 - `GET /items/{id}` → 完整项目（含 kind、子项数、extra: [{name, value}]）
 - `GET /items/{id}/children?kinds=&sort=` → 子项（含 Image/Audio，按 sortOrder）
-- `GET /images/{imageId}` → 图片字节（长缓存）
-- `GET /items/{id}/media` → 播放信息（master URL、音轨、字幕、章节、trickplay）
-- `GET /catalog/version` → {version, generatedAt}
-- `POST /catalog`：请求体为 catalog.db 原始字节，`X-Emby-Token` 为管理员令牌；原子替换并重新打开。
+- `GET /images/{imageId}` → 图片：Hmac 时 302 到预签名 URL，Proxy 时由后端透传；`?full=1` 取 2560 大图（没有则回退 1280），默认 1280
+- `GET /items/{id}/media` → 播放信息（master URL、音轨、字幕、章节；新后端的 `trickplay` 恒为空）
+- `GET /catalog/version` → {version, generatedAt}；新后端的 `version` = `SyncMeta.CatalogVersion`（每次推送/快照 +1），`generatedAt` 为上次同步时间
+- `POST /catalog`（**遗留，仅旧 C# Backend**）：请求体为 catalog.db 原始字节，`X-Emby-Token` 为管理员令牌；原子替换并重新打开。新后端已移除。
 
 响应约定（Web 已按此实现）：
 - Library.id 与 Jellyfin CollectionFolder id 相同（比较时忽略大小写和连字符）。
@@ -339,15 +343,33 @@ CREATE TABLE Trickplay (                           -- 进度条缩略图（拼�
   - 用可修改的预设（带合理默认值）驱动流程，常用操作一键完成；
   - 高级项折叠在“高级”里；设置按少量清晰的分类组织。
 
-## 10. 同步协议（MediaCenter ⇄ 新后端；客户端在 MediaCenter 第 4 阶段实现，**服务端为第 6 阶段，尚未实现**）
+## 10. 同步协议（MediaCenter ⇄ Backend；客户端 `SyncService`，服务端 `DoushaMediaBackend/server/src/sync/`）
 
-- 目的：把本地 `resource.db` 的同步表（§3）推送到远端（Cloudflare Worker + D1 或 SQLite），远端同一时间只接受 1 个 MediaCenter（租约）。本地为准；重新连上时先拉取远端在断连期间产生的变更（只有远端能写的那部分，目前为空，协议先留好），再推送。
-- 基址 `<BackendUrl>/sync/v1`，`Authorization: Bearer <管理授权>`，JSON camelCase。
-- `POST /lease {centerId, token?}` → 200 `{token, expiresAt, appliedSeq, schemaVersion}`；409 `{holder, expiresAt}`（其他 MediaCenter 持有未过期租约）。租约 300 秒，每 60 秒续租。
-- `POST /push {token, baseSeq, upToSeq, changes:[{table, key:[…], op:"U"|"D", row:{列:值}|null}]}` → 200 `{appliedSeq}`；409 租约失效；412 `{appliedSeq}`（baseSeq ≠ 远端 appliedSeq）。每批 ≤ 2000 行。删除按外键级联执行（远端开启 foreign_keys）。同一批里同 (表, 键) 只保留最后一次，行按当前内容读取，已不存在则 op 为 `D`。
-- `POST /snapshot {token, part, last, upToSeq, tables:{表:[行]}}` → part 0 先清空所有同步表；last = true 时 appliedSeq = upToSeq。
-- `GET /remote-changes?after=<seq>&token=<t>` → `{changes:[{seq, table, key, op, row}], lastSeq}`；`POST /ack {token, seq}`。目前远端没有可写的同步表，返回空；保留给以后远端登记的数据。本地应用规则：同一键在本地有未推送变更 → 本地为准，跳过。
-- `PUT /config {token, storages:[{id, kind, bucket, endpoint, region, accessMode, delivery, hmacTtlSeconds, cacheControl}]}`：外部访问配置（密钥另由 Worker 秘密键下发）。
-- 图片：推送 `ItemImage` / `ImageInfo` 前，把图片上传到默认流媒体存储 `images/<sha>.<ext>`（第 6 阶段）。
-- 客户端流程（MediaCenter `SyncService`）：取租约 → `appliedSeq < PushedSeq` 或 `schemaVersion` 不符 → 发送快照；`appliedSeq > PushedSeq` → 以远端为准对齐 → 拉取远端变更、应用、`ack` → 循环推送（412 回到对齐步骤）。变更来自 `ChangeLog`（本地序号 `Seq`），`SyncState` 记 `PushedSeq / PulledSeq / LastError`；每批成功后清理已推送的 `ChangeLog`。网络错误显示「离线」并保留变更，下次重试；租约被占用时只显示状态、不推送。
-- 同步表结构版本 = `resource.db` 的 user_version（当前 14）。
+- 目的：把本地 `resource.db` 的同步表（§3）推送到远端（Cloudflare Worker + D1，或 Node + SQLite），远端同一时间只接受 1 个 MediaCenter（租约）。本地为准；重新连上时先拉取远端在断连期间产生的变更（目前只有远端报告 `JobReport`，§11），再推送。不做多 MediaCenter 合并，也不做冲突解决。
+- 基址 `<BackendUrl>/sync/v1`，`Authorization: Bearer <ADMIN_SECRET>`（错误 → 401）。JSON camelCase；**例外**：同步行对象（`row`、快照 `tables` 下的行）的键是列名原样（如 `"Sha256"`），`tables` 的键是表名原样（如 `"File"`）。所有响应体都是 JSON（成功至少 `{}`）；错误体 `{"error":"中文说明"}`；时间为 Unix 毫秒。
+- 远端表结构：无类型、无外键、无触发器（§3）。`ChangeReader` 按「当前内容」发送行，跨批次可能先到引用方（如 `File.OutputId` 先于其 `TranscodeOutput`），远端外键会让该批永远失败；本地删除的级联会触发子表 DELETE 触发器，`ChangeLog` 已带上每一行的 `D`，远端无需级联。
+- `POST /lease {centerId, token?}`（`token` 可为 null）→ 200 `{token, expiresAt, appliedSeq, schemaVersion}`；409 `{holder, expiresAt}`（其他 MediaCenter 持有未过期租约）。租约 300 秒，每个带 token 的合法请求都顺延到 now + 300 秒；MediaCenter 每 60 秒同步一次即续租；同一 `centerId` 可直接重取（重启后无需等过期）。`schemaVersion` 在第一次快照完成前为 0，之后为后端编译常量 `SYNC_SCHEMA_VERSION`。
+- `POST /push {token, baseSeq, upToSeq, changes:[{table, key:[…], op:"U"|"D", row:{列:值}|null}]}` → 200 `{appliedSeq}`（= upToSeq）；409 租约失效；412 `{appliedSeq}`（baseSeq ≠ 远端 appliedSeq）；`changes.length > 2000` 或 `upToSeq < baseSeq` → 400。`changes` 可为空（ChangeLog 里只有非同步表的条目时仍推进 upToSeq）。同一批里同 (表, 键) 只保留最后一次，行按当前内容读取，已不存在则 op 为 `D`。后端先删后写，每条语句用 `json_each(?)` 一次处理一批行（避开 D1 每语句 100 个绑定参数的上限），可分多次 batch，**最后一个 batch 才写 `AppliedSeq`**——中途失败时客户端以同一 baseSeq 重推，upsert/delete 幂等，结果收敛。
+- `POST /snapshot {token, part, last, upToSeq, tables:{表:[行]}}`：每个分片只带 1 个表、≤ 500 行，分片号跨表连续递增，不连续 → 400；空库只发一个 `{part:0, last:true, tables:{}}`。各分片写入 `Snap_<表>`；`last = true` 的分片在一个 batch 内清空正式表、从暂存表复制、清空暂存表、写 `AppliedSeq = upToSeq` 与 `SchemaVersion`，读者不会看到半空的库。→ 200 `{appliedSeq}`。
+- `GET /remote-changes?after=<seq>&token=<t>` → `{changes:[{seq, table, key, op, row}], lastSeq}`，每次最多 500 条，`lastSeq` 为最后一条的 seq（没有则等于 after）；`POST /ack {token, seq}` → 删除 `Seq ≤ seq` 的远端变更，200 `{}`。本地应用规则：同一键在本地有未推送变更 → 本地为准，跳过。
+- `PUT /config {token, storages:[…], workers:[…]}` → 200 `{}`。`storages` 只含 `AccessMode ≠ None` 的 R2/S3 存储：`{id, kind, bucket?, endpoint?, region?, useHttp, forcePathStyle, accessMode: "Backend"|"Worker", delivery: "Hmac"|"Proxy", hmacTtlSeconds, cacheControl?, isDefaultStreaming}`（R2 已填实际值 `<accountId>.r2.cloudflarestorage.com` / `auto`；`endpoint` 为 null 表示 AWS，主机 `s3.<region>.amazonaws.com`）。`workers` 为 `[{id, name, tokenHash}]`，`tokenHash` = 调度令牌 UTF-8 的 SHA-256 小写十六进制，供 §11 鉴权。密钥不在其中（§5）。
+- 图片：推送 `ItemImage` / `ImageInfo` 前，`ImagePublisher` 把引用到的图片缩小后上传到默认流媒体存储 `images/<sha256>/1280|2560`，用 `ImageUpload` 记录已上传的（§5）。
+- 客户端流程（`SyncService`）：取租约 → `appliedSeq < PushedSeq` 或 `schemaVersion` 不符 → 发送快照；`appliedSeq > PushedSeq` → 以远端为准对齐 → `PUT /config` → 拉取远端变更、应用、`ack` → 循环推送（412 回到对齐步骤）。变更来自 `ChangeLog`（本地序号 `Seq`），`SyncState` 记 `PushedSeq / PulledSeq / LastError`；每批成功后清理已推送的 `ChangeLog`。网络错误显示「离线」并保留变更，下次重试；租约被占用时只显示状态、不推送；后端 `syncSchemaVersion` 与本机不一致时提示更新后端。
+- 同步表结构版本 `SyncSchema.Version`（当前 14）只在同步表结构变化时提升，与 `resource.db` 的 user_version（当前 15）脱钩；后端 `SYNC_SCHEMA_VERSION`、Worker 包的 `manifest.json`（`syncSchemaVersion`）都要与之一致。
+
+## 11. 远端报告（转码 Worker → Backend，MediaCenter 离线期间）
+
+- 转码 Worker 完成/失败时先报给 MediaCenter（§4）；MediaCenter 不可达时，把结果 POST 到心跳返回的 `settings.reportUrl`（Backend 的 `/report/v1`）。Worker 不读响应体，任何 2xx 视为成功；结果在 Worker 磁盘上保留到投递成功。
+- 鉴权：`Authorization: Bearer <Worker 的调度令牌>`；Backend 取令牌的 SHA-256 小写十六进制，与 `PUT /config` 的 `workers[].tokenHash` 比对；不认识 → 401；格式错 → 400。
+- `POST /report/v1/jobs/{jobId}/complete {prefix, manifest}`：`prefix` = `media/<jobId>-<attempt>/`，`manifest` 为 §4 的 manifest。`POST /report/v1/jobs/{jobId}/fail {prefix, error, log?}`。→ 200 `{seq}`；`jobId` 经 URL 转义，后端解码。同一 (jobId, prefix) 只记第一份，重复报告返回同一 seq。
+- 后端写入 `RemoteChange`，对应远端变更 `{seq, table:"JobReport", key:[jobId, prefix], op:"U", row:{workerId, kind:"complete"|"fail", prefix, manifest|null, error|null, log|null, reportedAt}}`。MediaCenter 下次同步经 `remote-changes` 拉取，由 `DispatchService.ApplyReports` 落地（等同 §2 的「完成」/「失败」），然后 `ack`。
+- 报告只是转交结果：前缀（`media/<jobId>-<attempt>/`）或 WorkerId 与当前任务不符、任务已取消或不在运行，报告直接忽略，该前缀由收回/取消时已排队的清理删除。例外：任务因「Worker 失联」被标为失败，而同一 Worker 的同一次输出完成报告到达时，撤销该前缀的清理并恢复任务，按正常完成处理。
+
+## 12. Cloudflare 部署（MediaCenter 一键完成）
+
+- 部署包：`DoushaMediaBackend` Release 的 `dousha-backend-worker.zip`（根目录只有单文件 ES 模块 `worker.js`，无外部 import，加 `manifest.json` = `{version, syncSchemaVersion, compatibilityDate}`）与 `DoushaMediaWeb` Release 的 `dousha-web.zip`；也可在设置里指定本地包目录（`worker/worker.js`、`worker/manifest.json`、`web/**`）代替下载。`manifest.json` 的 `syncSchemaVersion` 与本机不一致时拒绝部署。
+- 资源命名：D1 数据库 `<name>-db`，KV 命名空间 `<name>-web`，Worker 名 `<name>`。
+- 绑定：`DB`（D1）、`WEB`（KV）、`SERVER_NAME`（plain_text，`DoushaMedia`）；秘密键 `ADMIN_SECRET`（同步管理授权，`/media` 签名派生也用它）、`STORAGE_<ID>`（§5，只为 `AccessMode = Worker` 的存储写）；`keep_bindings` 保留已有 secret_text。
+- Web 托管：文件存入 KV，键 `web/<版本>/<路径>`，`web/current` 为当前版本（Release tag 或本地目录内容哈希前 12 位）；后端在 `/web/` 提供，`/` 与 `/web` 302 到 `/web/`，`/web/config.json` 由后端生成。Node 部署从 `DOUSHA_WEB_DIR` 目录读取。
+- 部署后健康检查：`GET <Url>/System/Info/Public`（无鉴权、新建的空库）必须返回 200。首次同步时 `schemaVersion` 为 0，MediaCenter 发送快照。
+- Node 部署（Docker/自建）：`node server.mjs`，环境变量 `ADMIN_SECRET`、`DOUSHA_DB`（SQLite 路径）、`DOUSHA_WEB_DIR`、`DOUSHA_PUBLIC_URL`、`STORAGE_<ID>` 等，见 `DoushaMediaBackend/server/README.md`。
