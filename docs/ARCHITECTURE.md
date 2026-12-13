@@ -77,7 +77,7 @@ Backend 的用户、登录令牌、播放进度、收藏在远端库的自有表
 - `POST /jobs/claim {freeSlots}` → `200 Job` 或 `204`（Worker 每 10 秒或空闲即调）。
 - `POST /jobs/{id}/progress {phase: Downloading|Transcoding|Merging|Uploading, percent, speed?}`。
 - `POST /jobs/{id}/complete {manifest}`；`POST /jobs/{id}/fail {error, log?}`。
-- 任务 30 分钟无心跳/进度即收回，标为失败（不自动重新分配，由用户重试）。
+- 任务 30 分钟无心跳/进度即收回，标为失败（不自动重新分配，由用户重试）。只计 MediaCenter 调度服务运行期间的沉默：MediaCenter 关闭期间 Worker 无法上报，重新启动后要再等满 30 分钟才收回。
 - progress/complete/fail 在任务已不属于该 Worker（取消或收回）时返回 409；阶段无效或 manifest 的 sha 不符返回 400；令牌无效 401。
 - 心跳中缺少某个已领取超过 2 分钟的任务 = Worker 重启，任务标为失败（Worker 失联）。`fail` 同样不自动重试。
 - 用户暂停转码/资源处理时，任务收回，Worker 之后的 progress/complete 得到 409，应停止该任务；继续时重新排队。

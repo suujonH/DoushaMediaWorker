@@ -95,7 +95,9 @@ public sealed class PendingCompletions(DispatchClient dispatch, Func<ReportClien
             }
             catch (JobGoneException)
             {
-                Log.Warn($"任务 {id} 已被服务器取消或收回，丢弃");
+                // After a backend report, 409 usually means MediaCenter already applied that report.
+                if (entry.Stored.Reported) Log.Info($"任务 {id} 的结果已经由后端转交，MediaCenter 不再需要");
+                else Log.Warn($"任务 {id} 已被服务器取消或收回，丢弃");
                 Settle(entry);
                 return true;
             }
