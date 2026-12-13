@@ -17,6 +17,9 @@ public static class Transport
     };
 }
 
+/// <summary>What became of a failure report: delivered (or the job is gone), persisted for retry, or not deliverable but still ours.</summary>
+public enum FailOutcome { Delivered, Persisted, Unreachable }
+
 /// <summary>
 /// Finished jobs whose result MediaCenter has not yet accepted. Each is kept on disk (complete.json) and retried;
 /// while MediaCenter is unreachable the result is also handed to the backend report API.
@@ -92,26 +95,26 @@ public sealed class PendingCompletions(DispatchClient dispatch, Func<ReportClien
     /// handed to the backend and retried like a completion; returns true then (the job directory must be kept).
     /// A transient (network) failure is only reported to MediaCenter, never persisted or relayed: the job resumes locally.
     /// </summary>
-    public async Task<bool> FailAsync(Job job, string jobDir, string error, string? log, CancellationToken stopping, bool transient = false)
+    public async Task<FailOutcome> ReportFailAsync(Job job, string jobDir, string error, string? log, CancellationToken stopping, bool transient = false)
     {
         if (error.Length > MaxError) error = error[..MaxError];
         if (log is not null && log.Length > MaxLog) log = log[^MaxLog..];
         try
         {
             await dispatch.FailAsync(job.Id, new FailRequest(error, log), stopping).ConfigureAwait(false);
-            return false;
+            return FailOutcome.Delivered;
         }
         catch (JobGoneException)
         {
             Log.Warn($"任务 {job.Id} 已被服务器取消或收回，丢弃");
-            return false;
+            return FailOutcome.Delivered;
         }
         catch (Exception e) when (Transport.IsUnreachable(e, stopping))
         {
             Log.Warn("上报失败时出错", e);
-            if (transient) return false;
+            if (transient) return FailOutcome.Unreachable;
             var entry = new Entry(jobDir, new Stored(job.Id, job.Output.Prefix, null, false, error, log ?? ""));
-            if (!Write(entry)) return false;
+            if (!Write(entry)) return FailOutcome.Delivered;
             entries[job.Id] = entry;
             await entry.Gate.WaitAsync(stopping).ConfigureAwait(false);
             try
@@ -123,14 +126,17 @@ public sealed class PendingCompletions(DispatchClient dispatch, Func<ReportClien
                 entry.Gate.Release();
             }
 
-            return true;
+            return FailOutcome.Persisted;
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             Log.Warn("上报失败时出错", e);
-            return false;
+            return FailOutcome.Delivered;
         }
     }
+
+    public async Task<bool> FailAsync(Job job, string jobDir, string error, string? log, CancellationToken stopping, bool transient = false)
+        => await ReportFailAsync(job, jobDir, error, log, stopping, transient).ConfigureAwait(false) == FailOutcome.Persisted;
 
     public async Task RetryAllAsync(CancellationToken stopping)
     {
