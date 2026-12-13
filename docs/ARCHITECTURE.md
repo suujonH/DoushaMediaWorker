@@ -9,7 +9,7 @@
 | --- | --- | --- |
 | DoushaMediaCenter | .NET 10 + Avalonia，Windows 桌面 | 管理端全部：拖入、分析、编辑、码率选择、归档上传、**转码任务分发服务器**、结果登记、缩略图、VMAF、媒体库与刮削、把同步表推送给 Backend（§10）、一键部署 Cloudflare Worker（§12）、MCP 服务 |
 | DoushaMediaWorker | .NET 10 控制台，win-x64 / linux-x64 | 只做转码：轮询 MediaCenter 领任务 → 从预签名 URL 下载源（归档对象或暂存 `source/<sha256>`）→ 转码 → 上传产物到 MediaCenter 指定的流媒体存储 → 上报文件清单；MediaCenter 不可达时把结果交给 Backend（§11）。自更新（GitHub Release 轮询） |
-| DoushaMediaBackend | `server/`：TypeScript（零依赖，自写路由），Cloudflare Worker + D1 + KV，或 Node + SQLite（`node:sqlite`） | 播放服务：读 MediaCenter 同步来的表（§3、§10），提供 **Jellyfin 兼容 API（只到播放为止，不含管理端）**、Web 用的扩展 API `/dousha/v1`、同步 `/sync/v1`、远端报告 `/report/v1`、存储代理 `/media/…`，并托管 Web（`/web/`）。不刮削、不实时转码。**遗留**：旧的 .NET 10 版本（读 `catalog.db`，§6）暂留在仓库中，是否退役待用户决定 |
+| DoushaMediaBackend | `server/`：TypeScript（零依赖，自写路由），Cloudflare Worker + D1 + KV，或 Node + SQLite（`node:sqlite`） | 播放服务：读 MediaCenter 同步来的表（§3、§10），提供 **Jellyfin 兼容 API（只到播放为止，不含管理端）**、Web 用的扩展 API `/dousha/v1`、同步 `/sync/v1`、远端报告 `/report/v1`、用户管理 `/admin/v1/users`、存储代理 `/media/…`，并托管 Web（`/web/`）。不刮削、不实时转码。**遗留**：旧的 .NET 10 版本（读 `catalog.db`，§6）暂留在仓库中，是否退役待用户决定 |
 | DoushaMediaWeb | jellyfin-vue 分支（Vue 3 + Vite） | Web 客户端：Jellyfin 能力 + Dousha 扩展（Session 内图片/音乐、分类与子资源排序） |
 
 不再存在：旧的 Jellyfin 分支服务器、AdminTools、Worker 内的 VMAF/缩略图、归档桶/转码桶之分（统一为“归档目录”）、Request 同步数据库。
@@ -373,3 +373,13 @@ CREATE TABLE Trickplay (                           -- 进度条缩略图（拼�
 - Web 托管：文件存入 KV，键 `web/<版本>/<路径>`，`web/current` 为当前版本（Release tag 或本地目录内容哈希前 12 位）；后端在 `/web/` 提供，`/` 与 `/web` 302 到 `/web/`，`/web/config.json` 由后端生成。Node 部署从 `DOUSHA_WEB_DIR` 目录读取。
 - 部署后健康检查：`GET <Url>/System/Info/Public`（无鉴权、新建的空库）必须返回 200。首次同步时 `schemaVersion` 为 0，MediaCenter 发送快照。
 - Node 部署（Docker/自建）：`node server.mjs`，环境变量 `ADMIN_SECRET`、`DOUSHA_DB`（SQLite 路径）、`DOUSHA_WEB_DIR`、`DOUSHA_PUBLIC_URL`、`STORAGE_<ID>` 等，见 `DoushaMediaBackend/server/README.md`。
+
+## 13. 用户管理
+
+Jellyfin/Web 用户只在 MediaCenter「外部访问 › 用户」管理（Web 不再有管理页，首个管理员仍由 `/wizard` 创建）。MediaCenter 用发布设置里的 `BackendUrl` 与令牌（`Authorization: Bearer <AdminSecret>`）调用：
+
+- `GET /admin/v1/users` → `{users:[{id, name, isAdmin, hasPassword, lastLoginAt}]}`（`lastLoginAt` 毫秒或 null，按名字排序）。
+- `POST /admin/v1/users {name, password?, isAdmin?}` → `{id}`；名字为空 400，重名（不分大小写）409。
+- `PUT /admin/v1/users/{id} {name?, password?, isAdmin?}` → `{}`；`password` 为 `""` 清除密码；改密码会注销该用户所有令牌；不存在 404；重名 409；取消最后一个管理员 409。
+- `DELETE /admin/v1/users/{id}` → `{}`；同时删除令牌、播放状态与显示偏好；删除最后一个管理员 409。
+- 错误体统一为 `{error}`；未设置 `ADMIN_SECRET` 时 503，令牌错误 401。
