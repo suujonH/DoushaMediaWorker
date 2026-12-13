@@ -122,9 +122,13 @@ public sealed class JobRunner(DispatchClient dispatch, HttpClient downloadHttp, 
                 case FailOutcome.Unreachable:
                     // Transient and MediaCenter unreachable: still this worker's job, keep the directory and try again.
                     return true;
+                case FailOutcome.Gone:
+                    // Canceled or taken away meanwhile: nobody will retry it here, so nothing is worth keeping.
+                    Delete(jobDir);
+                    return false;
             }
 
-            // Delivered (or the job is gone): a transient failure keeps its directory for the user's retry.
+            // Delivered: a transient failure keeps its directory for the user's retry.
             if (!transient) Delete(jobDir);
         }
 

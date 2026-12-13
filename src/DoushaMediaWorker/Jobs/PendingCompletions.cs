@@ -17,8 +17,8 @@ public static class Transport
     };
 }
 
-/// <summary>What became of a failure report: delivered (or the job is gone), persisted for retry, or not deliverable but still ours.</summary>
-public enum FailOutcome { Delivered, Persisted, Unreachable }
+/// <summary>What became of a failure report: delivered, the job is gone (409/404/410), persisted for retry, or not deliverable but still ours.</summary>
+public enum FailOutcome { Delivered, Gone, Persisted, Unreachable }
 
 /// <summary>
 /// Finished jobs whose result MediaCenter has not yet accepted. Each is kept on disk (complete.json) and retried;
@@ -107,7 +107,7 @@ public sealed class PendingCompletions(DispatchClient dispatch, Func<ReportClien
         catch (JobGoneException)
         {
             Log.Warn($"任务 {job.Id} 已被服务器取消或收回，丢弃");
-            return FailOutcome.Delivered;
+            return FailOutcome.Gone;
         }
         catch (Exception e) when (Transport.IsUnreachable(e, stopping))
         {

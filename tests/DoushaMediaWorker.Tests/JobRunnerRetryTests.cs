@@ -108,6 +108,26 @@ public class JobRunnerRetryTests : IDisposable
     }
 
     [Fact]
+    public async Task Transient_DuringRetry_FailConflict_DropsJobAndDirectory()
+    {
+        // The retry fails again before any progress call learns of the cancel; the 409 arrives on /fail instead.
+        var attempts = 0;
+        var (runner, center) = Create(
+            path => path.EndsWith("/fail") && attempts >= 2 ? Status(HttpStatusCode.Conflict) : throw new HttpRequestException("refused"),
+            (_, _, _, _) =>
+            {
+                Interlocked.Increment(ref attempts);
+                throw new HttpRequestException("storage down");
+            });
+        var dir = Path.Combine(root, "job");
+
+        await runner.RunAsync(MakeJob(), dir, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(2, attempts);
+        Assert.Equal(2, center.Requests.Count(r => r.EndsWith("/fail")));
+        Assert.False(Directory.Exists(dir));
+    }
+
+    [Fact]
     public async Task Transient_MediaCenterReachable_ReportsFailOnce_KeepsDirectory_NoRetry()
     {
         var attempts = 0;
