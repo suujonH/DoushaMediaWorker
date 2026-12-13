@@ -134,6 +134,129 @@ public class PendingCompletionsTests : IDisposable
     }
 
     [Fact]
+    public async Task Fail_Unreachable_PersistsAndReportsToBackendOnce()
+    {
+        var reachable = false;
+        var (pending, center, backend) = Create(root, _ => reachable ? Status(HttpStatusCode.OK) : throw new HttpRequestException("refused"));
+        var dir = MakeDir();
+
+        Assert.True(await pending.FailAsync(MakeJob(), dir, new string('e', 3000), new string('l', 70_000), CancellationToken.None));
+        Assert.Equal(["/report/v1/jobs/job-1/fail"], backend.Requests);
+        Assert.True(Directory.Exists(dir));
+        Assert.Contains("job-1", pending.JobIds);
+        var stored = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, PendingCompletions.FailFile))).RootElement;
+        Assert.True(stored.GetProperty("reported").GetBoolean());
+        Assert.Equal(2000, stored.GetProperty("error").GetString()!.Length);
+        Assert.Equal(64_000, stored.GetProperty("log").GetString()!.Length);
+
+        await pending.RetryAllAsync(CancellationToken.None);
+        Assert.Single(backend.Requests);
+
+        reachable = true;
+        await pending.RetryAllAsync(CancellationToken.None);
+        Assert.False(Directory.Exists(dir));
+        Assert.Empty(pending.JobIds);
+        Assert.EndsWith("/jobs/job-1/fail", center.Requests[^1]);
+        Assert.Single(backend.Requests);
+    }
+
+    [Fact]
+    public async Task Fail_Delivered_NothingPersisted()
+    {
+        var (pending, _, backend) = Create(root, _ => Status(HttpStatusCode.OK));
+        var dir = MakeDir();
+
+        Assert.False(await pending.FailAsync(MakeJob(), dir, "boom", "log", CancellationToken.None));
+        Assert.Empty(backend.Requests);
+        Assert.False(File.Exists(Path.Combine(dir, PendingCompletions.FailFile)));
+        Assert.Empty(pending.JobIds);
+    }
+
+    [Fact]
+    public async Task Fail_Restore_DeliversAfterRestart()
+    {
+        var (first, _, _) = Create(root, _ => throw new HttpRequestException("refused"), withReport: false);
+        var dir = MakeDir();
+        Assert.True(await first.FailAsync(MakeJob(), dir, "boom", "log", CancellationToken.None));
+
+        var (second, center, backend) = Create(root, _ => Status(HttpStatusCode.OK));
+        second.Restore();
+        Assert.Equal(["job-1"], second.JobIds);
+        await second.RetryAllAsync(CancellationToken.None);
+        Assert.Equal(["/api/dispatch/v1/jobs/job-1/fail"], center.Requests);
+        Assert.Empty(backend.Requests);
+        Assert.False(Directory.Exists(dir));
+        Assert.Empty(second.JobIds);
+    }
+
+    [Fact]
+    public async Task Fail_Restore_ReportsToBackendWhenStillDown_NotTwice()
+    {
+        var (first, _, _) = Create(root, _ => throw new HttpRequestException("refused"), withReport: false);
+        var dir = MakeDir();
+        await first.FailAsync(MakeJob(), dir, "boom", "log", CancellationToken.None);
+
+        var (second, _, backend) = Create(root, _ => throw new HttpRequestException("refused"));
+        second.Restore();
+        await second.RetryAllAsync(CancellationToken.None);
+        await second.RetryAllAsync(CancellationToken.None);
+        Assert.Equal(["/report/v1/jobs/job-1/fail"], backend.Requests);
+    }
+
+    [Fact]
+    public async Task Fail_Conflict_DropsPersistedFail()
+    {
+        var conflict = false;
+        var (pending, _, _) = Create(root, _ => conflict ? Status(HttpStatusCode.Conflict) : throw new HttpRequestException("refused"));
+        var dir = MakeDir();
+        Assert.True(await pending.FailAsync(MakeJob(), dir, "boom", "log", CancellationToken.None));
+
+        conflict = true;
+        await pending.RetryAllAsync(CancellationToken.None);
+        Assert.False(Directory.Exists(dir));
+        Assert.Empty(pending.JobIds);
+    }
+
+    [Fact]
+    public async Task Fail_Conflict_OnFirstAttempt_PersistsNothing()
+    {
+        var (pending, _, backend) = Create(root, _ => Status(HttpStatusCode.Conflict));
+        var dir = MakeDir();
+        Assert.False(await pending.FailAsync(MakeJob(), dir, "boom", "log", CancellationToken.None));
+        Assert.Empty(backend.Requests);
+        Assert.Empty(pending.JobIds);
+    }
+
+    [Fact]
+    public async Task RetryAll_AttemptsImmediately_AfterRestore()
+    {
+        var (first, _, _) = Create(root, _ => throw new HttpRequestException("refused"), withReport: false);
+        var dir = MakeDir();
+        await first.CompleteAsync(MakeJob(), dir, MakeManifest(), CancellationToken.None);
+
+        var (second, center, _) = Create(root, _ => Status(HttpStatusCode.OK));
+        second.Restore();
+        var started = DateTime.UtcNow;
+        await second.RetryAllAsync(CancellationToken.None);
+        Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(5));
+        Assert.Single(center.Requests);
+        Assert.Empty(second.JobIds);
+    }
+
+    [Fact]
+    public async Task Fail_Transient_Unreachable_IsNotPersistedNorRelayed()
+    {
+        var (pending, _, backend) = Create(root, _ => throw new HttpRequestException("refused"));
+        var dir = MakeDir();
+
+        Assert.False(await pending.FailAsync(MakeJob(), dir, "net", "log", CancellationToken.None, transient: true));
+        Assert.Empty(backend.Requests);
+        Assert.False(File.Exists(Path.Combine(dir, PendingCompletions.FailFile)));
+        Assert.Empty(pending.JobIds);
+        Assert.True(Directory.Exists(dir));
+    }
+
+    [Fact]
     public void IsUnreachable_ClassifiesErrors()
     {
         var ct = CancellationToken.None;

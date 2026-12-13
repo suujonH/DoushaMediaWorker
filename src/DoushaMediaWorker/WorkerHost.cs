@@ -129,7 +129,8 @@ public sealed class WorkerHost(WorkerOptions options, string configPath, FfmpegP
         foreach (var dir in Directory.EnumerateDirectories(JobsRoot))
         {
             var file = Path.Combine(dir, JobRunner.JobFile);
-            if (!File.Exists(file) || File.Exists(Path.Combine(dir, PendingCompletions.CompleteFile))) continue;
+            if (!File.Exists(file) || File.Exists(Path.Combine(dir, PendingCompletions.CompleteFile))
+                || File.Exists(Path.Combine(dir, PendingCompletions.FailFile))) continue;
             try
             {
                 var job = JsonSerializer.Deserialize<Job>(File.ReadAllText(file), Json.Options);
@@ -151,7 +152,8 @@ public sealed class WorkerHost(WorkerOptions options, string configPath, FfmpegP
         {
             if (DateTime.UtcNow - Directory.GetLastWriteTimeUtc(dir) < TimeSpan.FromDays(3)) continue;
             // A finished upload waiting to be confirmed must survive a long MediaCenter outage.
-            if (File.Exists(Path.Combine(dir, "complete.json"))) continue;
+            if (File.Exists(Path.Combine(dir, PendingCompletions.CompleteFile))
+                || File.Exists(Path.Combine(dir, PendingCompletions.FailFile))) continue;
             try
             {
                 Directory.Delete(dir, true);
@@ -215,14 +217,16 @@ public sealed class WorkerHost(WorkerOptions options, string configPath, FfmpegP
         }
     }
 
-    /// <summary>Retries delivering finished results to MediaCenter once a minute.</summary>
+    /// <summary>Delivers pending results right away, then retries once a minute.</summary>
     async Task RetryLoopAsync(CancellationToken stopping)
     {
+        var first = true;
         while (!stopping.IsCancellationRequested)
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(60), stopping).ConfigureAwait(false);
+                if (!first) await Task.Delay(TimeSpan.FromSeconds(60), stopping).ConfigureAwait(false);
+                first = false;
                 await pending.RetryAllAsync(stopping).ConfigureAwait(false);
             }
             catch (OperationCanceledException)

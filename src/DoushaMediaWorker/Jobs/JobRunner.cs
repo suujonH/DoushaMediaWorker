@@ -78,30 +78,13 @@ public sealed class JobRunner(DispatchClient dispatch, HttpClient downloadHttp, 
         {
             Log.Error($"任务 {job.Id} 失败", e);
             var log = e is ProcessFailedException p ? p.Log : e.ToString();
-            if (log.Length > 64_000) log = log[^64_000..];
-            try
-            {
-                await dispatch.FailAsync(job.Id, new FailRequest(e.Message, log), stopping).ConfigureAwait(false);
-            }
-            catch (Exception report) when (report is not OperationCanceledException)
-            {
-                Log.Warn("上报失败时出错", report);
-                if (Transport.IsUnreachable(report, stopping) && pending.Report is { } backend)
-                {
-                    try
-                    {
-                        await backend.FailAsync(job.Id, new ReportFailRequest(job.Output.Prefix, e.Message, log), stopping).ConfigureAwait(false);
-                        Log.Info($"MediaCenter 无法连接，已把任务 {job.Id} 的失败交给后端");
-                    }
-                    catch (Exception remote) when (remote is not OperationCanceledException)
-                    {
-                        Log.Warn("向后端上报失败时出错", remote);
-                    }
-                }
-            }
+            if (log.Length > PendingCompletions.MaxLog) log = log[^PendingCompletions.MaxLog..];
+            // Network trouble keeps the segments and resumes on restart; a broken source or plan does not.
+            var transient = e is HttpRequestException or AmazonServiceException or IOException;
+            // Undeliverable real failures are persisted and retried; their directory must stay.
+            if (await pending.FailAsync(job, jobDir, e.Message, log, stopping, transient).ConfigureAwait(false)) return;
 
-            // Network trouble keeps the segments for a retry; a broken source or plan does not.
-            if (e is not (HttpRequestException or AmazonServiceException or IOException)) Delete(jobDir);
+            if (!transient) Delete(jobDir);
         }
     }
 

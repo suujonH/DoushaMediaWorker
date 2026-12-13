@@ -24,13 +24,21 @@ public static class Transport
 public sealed class PendingCompletions(DispatchClient dispatch, Func<ReportClient?> report, string jobsRoot)
 {
     public const string CompleteFile = "complete.json";
+    public const string FailFile = "fail.json";
+    public const int MaxError = 2000;
+    public const int MaxLog = 64_000;
 
-    sealed record Stored(string JobId, string Prefix, Manifest Manifest, bool Reported);
+    /// <summary>A finished job (Manifest set) or a failed one (Error set).</summary>
+    sealed record Stored(string JobId, string Prefix, Manifest? Manifest, bool Reported, string? Error = null, string? Log = null)
+    {
+        public bool IsFail => Manifest is null;
+    }
 
     sealed class Entry(string dir, Stored stored)
     {
         public string Dir { get; } = dir;
         public Stored Stored { get; set; } = stored;
+        public string FileName => Stored.IsFail ? FailFile : CompleteFile;
         public SemaphoreSlim Gate { get; } = new(1, 1);
     }
 
@@ -46,18 +54,26 @@ public sealed class PendingCompletions(DispatchClient dispatch, Func<ReportClien
         if (!Directory.Exists(jobsRoot)) return;
         foreach (var dir in Directory.EnumerateDirectories(jobsRoot))
         {
-            var file = Path.Combine(dir, CompleteFile);
-            if (!File.Exists(file)) continue;
-            try
+            foreach (var name in new[] { CompleteFile, FailFile })
             {
-                var stored = JsonSerializer.Deserialize<Stored>(File.ReadAllText(file), Json.Options);
-                if (stored is null || string.IsNullOrEmpty(stored.JobId)) continue;
-                entries[stored.JobId] = new Entry(dir, stored);
-                Log.Info($"任务 {stored.JobId} 已完成但尚未得到 MediaCenter 确认，继续等待");
-            }
-            catch (Exception e) when (e is JsonException or IOException)
-            {
-                Log.Warn($"无法读取 {file}", e);
+                var file = Path.Combine(dir, name);
+                if (!File.Exists(file)) continue;
+                try
+                {
+                    var stored = JsonSerializer.Deserialize<Stored>(File.ReadAllText(file), Json.Options);
+                    if (stored is null || string.IsNullOrEmpty(stored.JobId)) continue;
+                    if (name == FailFile) stored = stored with { Manifest = null, Error = stored.Error ?? "" };
+                    else if (stored.Manifest is null) continue;
+                    entries[stored.JobId] = new Entry(dir, stored);
+                    Log.Info(stored.IsFail
+                        ? $"任务 {stored.JobId} 已失败但尚未得到 MediaCenter 确认，继续等待"
+                        : $"任务 {stored.JobId} 已完成但尚未得到 MediaCenter 确认，继续等待");
+                    break;
+                }
+                catch (Exception e) when (e is JsonException or IOException)
+                {
+                    Log.Warn($"无法读取 {file}", e);
+                }
             }
         }
     }
@@ -71,16 +87,61 @@ public sealed class PendingCompletions(DispatchClient dispatch, Func<ReportClien
         return await AttemptAsync(entry, stopping).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Reports a failed job to MediaCenter. When MediaCenter is unreachable the failure is persisted (fail.json),
+    /// handed to the backend and retried like a completion; returns true then (the job directory must be kept).
+    /// A transient (network) failure is only reported to MediaCenter, never persisted or relayed: the job resumes locally.
+    /// </summary>
+    public async Task<bool> FailAsync(Job job, string jobDir, string error, string? log, CancellationToken stopping, bool transient = false)
+    {
+        if (error.Length > MaxError) error = error[..MaxError];
+        if (log is not null && log.Length > MaxLog) log = log[^MaxLog..];
+        try
+        {
+            await dispatch.FailAsync(job.Id, new FailRequest(error, log), stopping).ConfigureAwait(false);
+            return false;
+        }
+        catch (JobGoneException)
+        {
+            Log.Warn($"任务 {job.Id} 已被服务器取消或收回，丢弃");
+            return false;
+        }
+        catch (Exception e) when (Transport.IsUnreachable(e, stopping))
+        {
+            Log.Warn("上报失败时出错", e);
+            if (transient) return false;
+            var entry = new Entry(jobDir, new Stored(job.Id, job.Output.Prefix, null, false, error, log ?? ""));
+            if (!Write(entry)) return false;
+            entries[job.Id] = entry;
+            await entry.Gate.WaitAsync(stopping).ConfigureAwait(false);
+            try
+            {
+                await TryReportAsync(entry, stopping).ConfigureAwait(false);
+            }
+            finally
+            {
+                entry.Gate.Release();
+            }
+
+            return true;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            Log.Warn("上报失败时出错", e);
+            return false;
+        }
+    }
+
     public async Task RetryAllAsync(CancellationToken stopping)
     {
         foreach (var entry in entries.Values.ToList())
         {
             if (stopping.IsCancellationRequested) return;
-            await AttemptAsync(entry, stopping).ConfigureAwait(false);
+            await AttemptAsync(entry, stopping, retry: true).ConfigureAwait(false);
         }
     }
 
-    async Task<bool> AttemptAsync(Entry entry, CancellationToken ct)
+    async Task<bool> AttemptAsync(Entry entry, CancellationToken ct, bool retry = false)
     {
         await entry.Gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -89,14 +150,18 @@ public sealed class PendingCompletions(DispatchClient dispatch, Func<ReportClien
             if (!entries.ContainsKey(id)) return true;
             try
             {
-                await dispatch.CompleteAsync(id, entry.Stored.Manifest, ct).ConfigureAwait(false);
+                if (entry.Stored.IsFail)
+                    await dispatch.FailAsync(id, new FailRequest(entry.Stored.Error ?? "", entry.Stored.Log), ct).ConfigureAwait(false);
+                else
+                    await dispatch.CompleteAsync(id, entry.Stored.Manifest!, ct).ConfigureAwait(false);
+                if (retry) Log.Info($"已把待处理的任务 {id} 的{(entry.Stored.IsFail ? "失败" : "结果")}送达 MediaCenter");
                 Settle(entry);
                 return true;
             }
             catch (JobGoneException)
             {
                 // After a backend report, 409 usually means MediaCenter already applied that report.
-                if (entry.Stored.Reported) Log.Info($"任务 {id} 的结果已经由后端转交，MediaCenter 不再需要");
+                if (entry.Stored.Reported) Log.Info($"任务 {id} 的{(entry.Stored.IsFail ? "失败" : "结果")}已经由后端转交，MediaCenter 不再需要");
                 else Log.Warn($"任务 {id} 已被服务器取消或收回，丢弃");
                 Settle(entry);
                 return true;
@@ -128,14 +193,17 @@ public sealed class PendingCompletions(DispatchClient dispatch, Func<ReportClien
         if (stored.Reported || report() is not { } client) return;
         try
         {
-            await client.CompleteAsync(stored.JobId, new ReportCompleteRequest(stored.Prefix, stored.Manifest), ct).ConfigureAwait(false);
+            if (stored.IsFail)
+                await client.FailAsync(stored.JobId, new ReportFailRequest(stored.Prefix, stored.Error ?? "", stored.Log), ct).ConfigureAwait(false);
+            else
+                await client.CompleteAsync(stored.JobId, new ReportCompleteRequest(stored.Prefix, stored.Manifest!), ct).ConfigureAwait(false);
             entry.Stored = stored with { Reported = true };
             Write(entry);
-            Log.Info($"MediaCenter 无法连接，已把任务 {stored.JobId} 的结果交给后端");
+            Log.Info($"MediaCenter 无法连接，已把任务 {stored.JobId} 的{(stored.IsFail ? "失败" : "结果")}交给后端");
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            Log.Warn($"把任务 {stored.JobId} 的结果交给后端失败", e);
+            Log.Warn($"把任务 {stored.JobId} 的{(stored.IsFail ? "失败" : "结果")}交给后端失败", e);
         }
     }
 
@@ -152,19 +220,21 @@ public sealed class PendingCompletions(DispatchClient dispatch, Func<ReportClien
         }
     }
 
-    static void Write(Entry entry)
+    static bool Write(Entry entry)
     {
         try
         {
             Directory.CreateDirectory(entry.Dir);
-            var path = Path.Combine(entry.Dir, CompleteFile);
+            var path = Path.Combine(entry.Dir, entry.FileName);
             var tmp = path + ".tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(entry.Stored, Json.Options));
             File.Move(tmp, path, true);
+            return true;
         }
         catch (IOException e)
         {
-            Log.Warn($"无法写入 {CompleteFile}", e);
+            Log.Warn($"无法写入 {entry.FileName}", e);
+            return false;
         }
     }
 }

@@ -84,7 +84,7 @@ Backend 的用户、登录令牌、播放进度、收藏在远端库的自有表
 - `Job.output.endpoint` 是完整 URL（`https://host` 或 `http://host`，由存储的「使用 HTTP」决定）；`Job.output.forcePathStyle`（bool）；`sessionToken` 有则下发。
 - **输出存储与前缀由 MediaCenter 决定**：该媒体单独指定了流媒体存储则用它，否则用默认流媒体存储；前缀为 `media/<jobId>-<attempt>/`（每次领取不同，重新转码不会覆盖正在播放的产物）。Worker 只管往 `output` 里写。
 - 源 URL 是预签名 GET：归档存储是对象存储时直接指向归档对象，否则指向暂存的 `source/<sha256>`。
-- Worker 的 complete/fail 结果先持久化到磁盘（「待完成」），MediaCenter 不可达时重试并改投 `reportUrl`（§11），投递成功后才删除；重启后继续。
+- Worker 的 complete/fail 结果先持久化到磁盘（「待完成」，`complete.json` / `fail.json`），MediaCenter 不可达时重试并改投 `reportUrl`（§11，只投一次），投递成功后才删除；重启后立即续投。网络类失败（存储或 MediaCenter 不可达）不算任务失败：保留工作目录，重启后续做，不改投后端。
 - 任务状态在 MediaCenter 内另有 Pending（未确认或已暂停）；各阶段与目标流程见 §2 第 4、5 步。
 
 ```jsonc
